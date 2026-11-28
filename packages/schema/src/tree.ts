@@ -1,0 +1,364 @@
+import type {
+  Span,
+  SpanKind,
+  SpanUsage,
+  Trace,
+  TraceIssue,
+  TraceTotals,
+} from "./types.js";
+import { EMPTY_TOTALS, isTerminalStatus } from "./types.js";
+
+/**
+ * Tree algebra over the flat span list.
+ *
+ * Every view wants a different projection of the same tree (rows, nodes, edges,
+ * flattened timeline). Those projections live here, not in React, so they are
+ * testable and reusable by CLI/export paths.
+ */
+
+export interface SpanNode {
+  span: Span;
+  children: SpanNode[];
+  depth: number;
+}
+
+/** Build the forest. Roots are spans whose parent is null or missing. */
+export function buildForest(spans: readonly Span[]): SpanNode[] {
+  const byId = new Map<string, SpanNode>();
+  for (const span of spans) {
+    byId.set(span.id, { span, children: [], depth: 0 });
+  }
+
+  const roots: SpanNode[] = [];
+  for (const node of byId.values()) {
+    const parentId = node.span.parentId;
+    const parent = parentId === null ? undefined : byId.get(parentId);
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+
+  const sortRec = (nodes: SpanNode[], depth: number) => {
+    nodes.sort((a, b) => a.span.start - b.span.start || a.span.id.localeCompare(b.span.id));
+    for (const node of nodes) {
+      node.depth = depth;
+      sortRec(node.children, depth + 1);
+    }
+  };
+  sortRec(roots, 0);
+  return roots;
+}
+
+/** Depth-first flatten, in start-time order. */
+export function flattenForest(forest: readonly SpanNode[]): SpanNode[] {
+  const out: SpanNode[] = [];
+  const walk = (nodes: readonly SpanNode[]) => {
+    for (const node of nodes) {
+      out.push(node);
+      walk(node.children);
+    }
+  };
+  walk(forest);
+  return out;
+}
+
+export interface TimelineRow {
+  span: Span;
+  depth: number;
+  /** Index of the "lane" (one lane per distinct parent) for Gantt-style rows. */
+  lane: number;
+}
+
+export function buildTimelineRows(spans: readonly Span[]): TimelineRow[] {
+  const forest = buildForest(spans);
+  const flat = flattenForest(forest);
+  const laneByParent = new Map<string | null, number>();
+  let nextLane = 0;
+  return flat.map((node) => {
+    const key = node.span.parentId;
+    let lane = laneByParent.get(key);
+    if (lane === undefined) {
+      lane = nextLane++;
+      laneByParent.set(key, lane);
+    }
+    return { span: node.span, depth: node.depth, lane };
+  });
+}
+
+export interface GraphNode {
+  id: string;
+  span: Span;
+  depth: number;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: "child" | "retry" | "handoff" | "reference" | "spawn";
+  label?: string;
+}
+
+export interface SpanGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+/** Graph projection: parent/child edges plus explicit links, deduplicated. */
+export function buildGraph(spans: readonly Span[], links: readonly { from: string; to: string; kind: string; label?: string }[] = []): SpanGraph {
+  const flat = flattenForest(buildForest(spans));
+  const present = new Set(flat.map((n) => n.span.id));
+  const nodes: GraphNode[] = flat.map((n) => ({ id: n.span.id, span: n.span, depth: n.depth }));
+  const edges: GraphEdge[] = [];
+  const seen = new Set<string>();
+
+  const push = (edge: GraphEdge) => {
+    if (seen.has(edge.id)) return;
+    seen.add(edge.id);
+    edges.push(edge);
+  };
+
+  for (const node of flat) {
+    if (node.span.parentId && present.has(node.span.parentId)) {
+      push({
+        id: `e:${node.span.parentId}->${node.span.id}`,
+        source: node.span.parentId,
+        target: node.span.id,
+        kind: "child",
+      });
+    }
+  }
+
+  for (const link of links) {
+    if (!present.has(link.from) || !present.has(link.to)) continue;
+    push({
+      id: `l:${link.kind}:${link.from}->${link.to}`,
+      source: link.from,
+      target: link.to,
+      kind: link.kind as GraphEdge["kind"],
+      ...(link.label === undefined ? {} : { label: link.label }),
+    });
+  }
+
+  return { nodes, edges };
+}
+
+/**
+ * Validate a raw span list and repair what can be repaired without losing
+ * information. Returns the same spans (never mutated) plus issues; consumers
+ * decide whether to surface or drop problematic spans.
+ */
+export function validateSpans(spans: readonly Span[]): { spans: Span[]; issues: TraceIssue[] } {
+  const issues: TraceIssue[] = [];
+  const seen = new Set<string>();
+  const accepted: Span[] = [];
+
+  for (const span of spans) {
+    if (seen.has(span.id)) {
+      issues.push({
+        code: "duplicate-id",
+        severity: "error",
+        message: `Duplicate span id "${span.id}"`,
+        spanId: span.id,
+      });
+      continue;
+    }
+    seen.add(span.id);
+    accepted.push(span);
+  }
+
+  const byId = new Map(accepted.map((s) => [s.id, s]));
+  for (const span of accepted) {
+    if (span.parentId !== null && !byId.has(span.parentId)) {
+      issues.push({
+        code: "orphan-span",
+        severity: "warning",
+        message: `Span "${span.id}" references missing parent "${span.parentId}"`,
+        spanId: span.id,
+      });
+    }
+    if (span.end !== null && span.end < span.start) {
+      issues.push({
+        code: "negative-duration",
+        severity: "warning",
+        message: `Span "${span.id}" ends before it starts`,
+        spanId: span.id,
+      });
+    }
+    if (!Number.isFinite(span.start) || span.start <= 0) {
+      issues.push({
+        code: "missing-timestamp",
+        severity: "warning",
+        message: `Span "${span.id}" has no usable start time`,
+        spanId: span.id,
+      });
+    }
+  }
+
+  const cycle = findCycle(accepted);
+  if (cycle) {
+    issues.push({
+      code: "cycle-detected",
+      severity: "error",
+      message: `Parent/child cycle detected: ${cycle.join(" -> ")}`,
+    });
+  }
+
+  if (accepted.length === 0) {
+    issues.push({ code: "empty-trace", severity: "warning", message: "Trace contains no spans" });
+  }
+
+  return { spans: accepted, issues };
+}
+
+function findCycle(spans: readonly Span[]): string[] | null {
+  const byId = new Map(spans.map((s) => [s.id, s]));
+  const state = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+
+  const visit = (id: string): string[] | null => {
+    const s = state.get(id) ?? 0;
+    if (s === 2) return null;
+    if (s === 1) {
+      const at = stack.indexOf(id);
+      return [...stack.slice(at), id];
+    }
+    state.set(id, 1);
+    stack.push(id);
+    const span = byId.get(id);
+    if (span && span.parentId !== null) {
+      const found = visit(span.parentId);
+      if (found) return found;
+    }
+    stack.pop();
+    state.set(id, 2);
+    return null;
+  };
+
+  for (const span of spans) {
+    const found = visit(span.id);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Span kinds that represent actual work rather than an envelope around other
+ * spans. `busyMs` unions only these intervals, so a root `agent` span (which by
+ * definition covers everything) does not double-count its children, and
+ * parallel tool calls contribute wall-clock time instead of their sum.
+ */
+const WORK_KINDS = new Set<SpanKind>(["llm", "tool", "retrieval", "embedding", "thinking"]);
+
+/**
+ * Total length of the union of a set of intervals. Overlapping work (parallel
+ * tool calls, an LLM span overlapping its own tool children) must not inflate
+ * "busy" time past wall-clock duration.
+ */
+export function unionDuration(intervals: ReadonlyArray<readonly [number, number]>): number {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  let total = 0;
+  let [curStart, curEnd] = sorted[0] ?? [0, 0];
+  for (const [start, end] of sorted.slice(1)) {
+    if (start <= curEnd) {
+      curEnd = Math.max(curEnd, end);
+    } else {
+      total += curEnd - curStart;
+      curStart = start;
+      curEnd = end;
+    }
+  }
+  return total + (curEnd - curStart);
+}
+
+/** Roll up usage/error/duration counters across all spans. */
+export function computeTotals(
+  spans: readonly Span[],
+  traceStart?: number,
+  traceEnd?: number | null,
+): TraceTotals {
+  const totals: TraceTotals = { ...EMPTY_TOTALS };
+  let minStart = traceStart ?? Number.POSITIVE_INFINITY;
+  let maxEnd = traceEnd === null || traceEnd === undefined ? Number.NEGATIVE_INFINITY : traceEnd;
+  const workIntervals: Array<readonly [number, number]> = [];
+
+  const addUsage = (usage: SpanUsage | undefined) => {
+    if (!usage) return;
+    totals.inputTokens += usage.input ?? 0;
+    totals.outputTokens += usage.output ?? 0;
+    totals.totalTokens += usage.totalTokens ?? (usage.input ?? 0) + (usage.output ?? 0);
+    totals.cost += usage.cost ?? 0;
+  };
+
+  for (const span of spans) {
+    totals.spanCount++;
+    if (span.kind === "llm") totals.llmCalls++;
+    if (span.kind === "tool") totals.toolCalls++;
+    if (span.status === "error") totals.errors++;
+    addUsage(span.usage);
+    minStart = Math.min(minStart, span.start);
+    if (span.end !== null) {
+      maxEnd = Math.max(maxEnd, span.end);
+      if (WORK_KINDS.has(span.kind)) workIntervals.push([span.start, span.end]);
+    }
+  }
+
+  totals.busyMs = unionDuration(workIntervals);
+  totals.durationMs =
+    Number.isFinite(minStart) && Number.isFinite(maxEnd) && maxEnd > minStart ? maxEnd - minStart : 0;
+  return totals;
+}
+
+/** Recompute derived fields on a trace after spans change. */
+export function refreshTrace(trace: Trace): Trace {
+  const endedAt =
+    trace.endedAt ??
+    trace.spans.reduce<number | null>((acc, s) => {
+      if (s.end === null) return acc;
+      return acc === null ? s.end : Math.max(acc, s.end);
+    }, null);
+  return {
+    ...trace,
+    endedAt,
+    totals: computeTotals(trace.spans, trace.startedAt, endedAt),
+  };
+}
+
+/** All ancestors of a span, nearest first. */
+export function ancestorsOf(span: Span, byId: ReadonlyMap<string, Span>): Span[] {
+  const out: Span[] = [];
+  const seen = new Set<string>([span.id]);
+  let cursor = span.parentId;
+  while (cursor !== null) {
+    if (seen.has(cursor)) break;
+    seen.add(cursor);
+    const parent = byId.get(cursor);
+    if (!parent) break;
+    out.push(parent);
+    cursor = parent.parentId;
+  }
+  return out;
+}
+
+/** Descendants of a span including itself, in flatten order. */
+export function subtreeOf(spanId: string, spans: readonly Span[]): Span[] {
+  const byParent = new Map<string | null, Span[]>();
+  for (const span of spans) {
+    const list = byParent.get(span.parentId);
+    if (list) list.push(span);
+    else byParent.set(span.parentId, [span]);
+  }
+  const out: Span[] = [];
+  const walk = (id: string) => {
+    const self = spans.find((s) => s.id === id);
+    if (!self) return;
+    out.push(self);
+    for (const child of byParent.get(id) ?? []) walk(child.id);
+  };
+  walk(spanId);
+  return out;
+}
+
+export function isOpen(span: Span): boolean {
+  return span.end === null || !isTerminalStatus(span.status);
+}

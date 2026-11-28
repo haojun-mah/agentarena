@@ -1,0 +1,187 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Span } from "@agentarena/schema";
+import { startServer, type AgentArenaServer } from "../src/server.js";
+
+let server: AgentArenaServer;
+let dataDir: string;
+
+beforeEach(async () => {
+  dataDir = await mkdtemp(join(tmpdir(), "agentarena-test-"));
+  // port 0 lets the OS pick a free port, so tests never collide with a running
+  // dev server or with each other.
+  server = await startServer({ port: 0, dataDir, host: "127.0.0.1" });
+});
+
+afterEach(async () => {
+  await server.close();
+  await rm(dataDir, { recursive: true, force: true });
+});
+
+function span(overrides: Partial<Span> & { id: string }): Span {
+  return {
+    traceId: "t",
+    parentId: null,
+    kind: "tool",
+    name: overrides.id,
+    start: 1000,
+    end: 2000,
+    status: "ok",
+    ...overrides,
+  };
+}
+
+async function json(path: string, init?: RequestInit): Promise<{ status: number; body: any }> {
+  const response = await fetch(`${server.url}${path}`, init);
+  const text = await response.text();
+  let body: unknown = text;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    // keep the raw text for HTML/static responses
+  }
+  return { status: response.status, body };
+}
+
+const post = (path: string, payload: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(payload),
+});
+
+describe("health", () => {
+  it("reports a data dir and zero live runs", async () => {
+    const { status, body } = await json("/api/health");
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ ok: true, liveRuns: 0, dataDir });
+  });
+});
+
+describe("live run lifecycle", () => {
+  it("ingests spans, persists the run, and serves it back", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "smoke" }));
+    expect(started.status).toBe(201);
+    const runId: string = started.body.runId;
+
+    const accepted = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [
+        span({ id: "root", kind: "agent", parentId: null, start: 0, end: 3000 }),
+        span({ id: "a", parentId: "root", start: 0, end: 1000 }),
+      ]),
+    );
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.accepted).toBe(2);
+
+    const finished = await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    expect(finished.status).toBe(200);
+
+    const loaded = await json(`/api/runs/${runId}`);
+    expect(loaded.status).toBe(200);
+    expect(loaded.body.trace.spans).toHaveLength(2);
+    // Totals must be derived from the spans, not left at the empty default the
+    // live run started with.
+    expect(loaded.body.trace.totals.spanCount).toBe(2);
+    expect(loaded.body.trace.totals.busyMs).toBe(1000);
+
+    const health = await json("/api/health");
+    expect(health.body.liveRuns).toBe(0);
+  });
+
+  it("accepts a single span object as well as an array", async () => {
+    const { body } = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "single" }));
+    const accepted = await json(`/api/runs/${body.runId}/spans`, post("/api/runs/live/start", span({ id: "x" })));
+    expect(accepted.body.accepted).toBe(1);
+  });
+
+  it("rejects spans for unknown runs", async () => {
+    const response = await json("/api/runs/nope/spans", post("/api/runs/nope/spans", span({ id: "x" })));
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe("live_run_not_found");
+  });
+
+  it("returns 404 when finishing an unknown run", async () => {
+    const response = await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId: "ghost" }));
+    expect(response.status).toBe(404);
+  });
+});
+
+describe("runs store", () => {
+  it("lists saved runs newest first", async () => {
+    await json("/api/runs", post("/api/runs", { id: "older", name: "older", spans: [span({ id: "a" })] }));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await json("/api/runs", post("/api/runs", { id: "newer", name: "newer", spans: [span({ id: "b" })] }));
+
+    const { body } = await json("/api/runs");
+    expect(body.runs).toHaveLength(2);
+    expect(body.runs[0].id).toBe("newer");
+  });
+
+  it("deletes a run", async () => {
+    await json("/api/runs", post("/api/runs", { id: "gone", name: "gone", spans: [span({ id: "a" })] }));
+    const deleted = await json("/api/runs/gone", { method: "DELETE" });
+    expect(deleted.body.deleted).toBe("gone");
+    const missing = await json("/api/runs/gone");
+    expect(missing.status).toBe(404);
+  });
+
+  it("405s / falls through on an unsupported method", async () => {
+    const response = await json("/api/runs", { method: "PUT" });
+    expect(response.status).toBeGreaterThanOrEqual(404);
+  });
+});
+
+describe("session loading", () => {
+  it("parses a pi session file into a trace", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agentarena-sessions-"));
+    const file = join(dir, "session.jsonl");
+    const lines = [
+      { type: "session_info", id: "h", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/tmp/proj", version: 3 },
+      {
+        type: "message",
+        id: "u",
+        parentId: "h",
+        timestamp: "2026-01-01T00:00:01.000Z",
+        message: { role: "user", timestamp: Date.parse("2026-01-01T00:00:01.000Z"), content: "hi" },
+      },
+      {
+        type: "message",
+        id: "a",
+        parentId: "u",
+        timestamp: "2026-01-01T00:00:04.000Z",
+        message: {
+          role: "assistant",
+          timestamp: Date.parse("2026-01-01T00:00:01.000Z"),
+          stopReason: "stop",
+          model: "test-model",
+          content: [{ type: "text", text: "hello" }],
+        },
+      },
+    ];
+    await writeFile(file, lines.map((line) => JSON.stringify(line)).join("\n"));
+
+    const { status, body } = await json("/api/sessions/load", post("/api/sessions/load", { file }));
+    expect(status).toBe(200);
+    expect(body.trace.spans.length).toBeGreaterThan(1);
+    const llm = body.trace.spans.find((s: Span) => s.kind === "llm");
+    expect(llm).toBeTruthy();
+    // 3s of real latency, recovered from the parent's completion timestamp.
+    expect(llm.end - llm.start).toBe(3000);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("404s for a missing session file", async () => {
+    const response = await json("/api/sessions/load", post("/api/sessions/load", { file: "/nope/nothing.jsonl" }));
+    expect(response.status).toBe(404);
+  });
+});
+
+describe("static viewer", () => {
+  it("serves /api/health even when no viewer is configured", async () => {
+    const response = await json("/api/health");
+    expect(response.status).toBe(200);
+  });
+});

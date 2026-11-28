@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+# esbuild ships a native binary via a postinstall script; pnpm blocks build
+# scripts by default, so allow just this one (Vite needs it).
+onlyBuiltDependencies:
+  - esbuild

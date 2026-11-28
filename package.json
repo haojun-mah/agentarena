@@ -1,0 +1,23 @@
+{
+  "name": "agentarena",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Visualize, trace, and compose agent loops. A graph-first tracing viewer for LLM agents, and a drag-and-drop arena for building research agent loops.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.17.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter \"./packages/**\" run build && pnpm --filter @agentarena/viewer build",
+    "serve": "node packages/server/dist/cli.js serve",
+    "arena": "node packages/server/dist/cli.js",
+    "dev": "pnpm run build && pnpm --parallel --filter @agentarena/server --filter @agentarena/viewer run dev",
+    "test": "pnpm -r run test",
+    "typecheck": "pnpm -r run typecheck"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

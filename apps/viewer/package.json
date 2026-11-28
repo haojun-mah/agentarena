@@ -1,0 +1,28 @@
+{
+  "name": "@agentarena/viewer",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Web viewer for agent traces: graph, timeline, tree, and span detail.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -b --noEmit"
+  },
+  "dependencies": {
+    "@agentarena/schema": "workspace:*",
+    "@dagrejs/dagre": "1.1.5",
+    "@xyflow/react": "12.12.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

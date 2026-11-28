@@ -1,0 +1,414 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import type { Span, Trace } from "@agentarena/schema";
+import { refreshTrace, validateSpans } from "@agentarena/schema";
+import { listSessionFiles, loadSessionTrace, newestSessionFile } from "@agentarena/pi-trace";
+
+/**
+ * The local trace server.
+ *
+ * Two jobs, one process, one port:
+ *
+ *  1. Storage/ingest for runs (`/api/*`): agents POST spans live; the viewer
+ *     reads traces back. Everything lives under `.agentarena/` in the project.
+ *  2. Hosting for the built viewer (`/`), so `agentarena open` is one command.
+ *
+ * Deliberately dependency-free: node:http only. The whole point of this tool is
+ * "works offline, trust nothing, no accounts", so a framework would be ironic.
+ * It binds to loopback by default.
+ */
+
+export interface ServerOptions {
+  port?: number;
+  host?: string;
+  /** Where traces and run state live. Defaults to `<cwd>/.agentarena`. */
+  dataDir?: string;
+  /** Directory of the built viewer to serve at `/`. Optional. */
+  viewerDir?: string;
+  /** Sessions root for the pi adapter. */
+  sessionsRoot?: string;
+  /** Called for every request; the CLI uses it for logging. */
+  log?: (line: string) => void;
+}
+
+export interface AgentArenaServer {
+  server: Server;
+  url: string;
+  close: () => Promise<void>;
+}
+
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+export async function startServer(options: ServerOptions = {}): Promise<AgentArenaServer> {
+  const port = options.port ?? 4477;
+  const host = options.host ?? "127.0.0.1";
+  const dataDir = resolve(options.dataDir ?? join(process.cwd(), ".agentarena"));
+  const runsDir = join(dataDir, "runs");
+  const log = options.log ?? (() => {});
+
+  await mkdir(runsDir, { recursive: true });
+
+  const inFlight = new Map<string, LiveRun>();
+  const clients = new Set<ServerResponse>();
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${port}`}`);
+    const path = url.pathname;
+    log(`${req.method} ${path}`);
+
+    try {
+      if (path.startsWith("/api/")) {
+        await handleApi(req, res, url, path);
+        return;
+      }
+      if (options.viewerDir) {
+        const served = await serveStatic(res, options.viewerDir, path);
+        if (served) return;
+      }
+      sendJson(res, 404, { error: "not_found", path });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`error: ${message}`);
+      sendJson(res, 500, { error: "internal", message });
+    }
+  });
+
+  async function handleApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    path: string,
+  ): Promise<void> {
+    // --- events stream (SSE) -------------------------------------------------
+    if (path === "/api/events") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+        "access-control-allow-origin": "*",
+      });
+      res.write(":connected\n\n");
+      clients.add(res);
+      const keepAlive = setInterval(() => res.write(":ping\n\n"), 15_000);
+      req.on("close", () => {
+        clearInterval(keepAlive);
+        clients.delete(res);
+      });
+      return;
+    }
+
+    // --- sessions ------------------------------------------------------------
+    if (path === "/api/sessions" && req.method === "GET") {
+      const files = await listSessionFiles(options.sessionsRoot);
+      sendJson(res, 200, { root: options.sessionsRoot ?? null, sessions: files });
+      return;
+    }
+
+    if (path === "/api/sessions/newest" && req.method === "GET") {
+      const cwd = url.searchParams.get("cwd") ?? undefined;
+      const file = await newestSessionFile({ ...(options.sessionsRoot ? { root: options.sessionsRoot } : {}), ...(cwd ? { cwd } : {}) });
+      sendJson(res, 200, { file });
+      return;
+    }
+
+    if (path === "/api/sessions/load" && req.method === "POST") {
+      const body = await readJson<{ file?: string }>(req);
+      if (!body.file) {
+        sendJson(res, 400, { error: "missing_file" });
+        return;
+      }
+      // A stale sidebar entry must read as "gone", not as a server crash.
+      try {
+        await stat(body.file);
+      } catch {
+        sendJson(res, 404, { error: "session_not_found", file: body.file });
+        return;
+      }
+      const trace = await loadSessionTrace(body.file);
+      sendJson(res, 200, { trace });
+      return;
+    }
+
+    // --- runs ----------------------------------------------------------------
+    if (path === "/api/runs" && req.method === "GET") {
+      const runs = await listRuns(runsDir);
+      sendJson(res, 200, { runs });
+      return;
+    }
+
+    if (path === "/api/runs" && req.method === "POST") {
+      const trace = await readJson<Trace>(req);
+      if (!trace || typeof trace !== "object" || !Array.isArray(trace.spans)) {
+        sendJson(res, 400, { error: "invalid_trace" });
+        return;
+      }
+      await saveTrace(runsDir, trace);
+      broadcast(clients, { type: "run_saved", runId: trace.id });
+      sendJson(res, 201, { id: trace.id });
+      return;
+    }
+
+    const runMatch = path.match(/^\/api\/runs\/([^/]+)$/);
+    if (runMatch && req.method === "GET") {
+      const id = decodeURIComponent(runMatch[1]!);
+      const trace = await loadRun(runsDir, id);
+      if (!trace) {
+        sendJson(res, 404, { error: "run_not_found", id });
+        return;
+      }
+      sendJson(res, 200, { trace });
+      return;
+    }
+    if (runMatch && req.method === "DELETE") {
+      const id = decodeURIComponent(runMatch[1]!);
+      const { rm } = await import("node:fs/promises");
+      await rm(join(runsDir, `${safeName(id)}.json`), { force: true });
+      sendJson(res, 200, { deleted: id });
+      return;
+    }
+
+    // --- live span ingest ----------------------------------------------------
+    if (path === "/api/runs/live/start" && req.method === "POST") {
+      const body = await readJson<{ name?: string; cwd?: string; model?: string; provider?: string }>(req);
+      const run = new LiveRun(body.name ?? "live run", body);
+      inFlight.set(run.trace.id, run);
+      broadcast(clients, { type: "run_started", runId: run.trace.id, name: run.trace.name });
+      sendJson(res, 201, { runId: run.trace.id });
+      return;
+    }
+
+    const spanMatch = path.match(/^\/api\/runs\/([^/]+)\/spans$/);
+    if (spanMatch && req.method === "POST") {
+      const id = decodeURIComponent(spanMatch[1]!);
+      const run = inFlight.get(id);
+      if (!run) {
+        sendJson(res, 404, { error: "live_run_not_found", id });
+        return;
+      }
+      const payload = await readJson<Span | Span[]>(req);
+      const spans = Array.isArray(payload) ? payload : [payload];
+      for (const span of spans) run.addSpan({ ...span, traceId: run.trace.id });
+      broadcast(clients, { type: "spans", runId: id, spans });
+      sendJson(res, 202, { accepted: spans.length });
+      return;
+    }
+
+    if (path === "/api/runs/live/finish" && req.method === "POST") {
+      const body = await readJson<{ runId: string }>(req);
+      const run = inFlight.get(body.runId);
+      if (!run) {
+        sendJson(res, 404, { error: "live_run_not_found", id: body.runId });
+        return;
+      }
+      const trace = run.finish();
+      await saveTrace(runsDir, trace);
+      inFlight.delete(trace.id);
+      broadcast(clients, { type: "run_finished", runId: trace.id });
+      sendJson(res, 200, { id: trace.id });
+      return;
+    }
+
+    if (path === "/api/health") {
+      sendJson(res, 200, {
+        ok: true,
+        version: "0.0.0",
+        liveRuns: inFlight.size,
+        dataDir,
+      });
+      return;
+    }
+
+    sendJson(res, 404, { error: "unknown_endpoint", path });
+  }
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    server.once("error", rejectPromise);
+    server.listen(port, host, () => resolvePromise());
+  });
+
+  // Read the bound port back off the socket: with `port: 0` the OS assigns one,
+  // and callers need the real address to talk to the server.
+  const address = server.address();
+  const boundPort = typeof address === "object" && address !== null ? address.port : port;
+  const url = `http://${host}:${boundPort}`;
+
+  return {
+    server,
+    url,
+    close: async () => {
+      for (const client of clients) client.end();
+      clients.clear();
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+    },
+  };
+}
+
+/** One in-progress trace, mutated by span POSTs. */
+class LiveRun {
+  readonly trace: Trace;
+  private readonly spanIndex = new Map<string, Span>();
+
+  constructor(name: string, meta: { cwd?: string; model?: string; provider?: string }) {
+    const now = Date.now();
+    this.trace = {
+      id: `live_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      name,
+      ...(meta.cwd ? { cwd: meta.cwd } : {}),
+      ...(meta.model ? { model: meta.model } : {}),
+      ...(meta.provider ? { provider: meta.provider } : {}),
+      startedAt: now,
+      endedAt: null,
+      source: { harness: "arena" },
+      spans: [],
+      links: [],
+      issues: [],
+      totals: {
+        spanCount: 0,
+        llmCalls: 0,
+        toolCalls: 0,
+        errors: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cost: 0,
+        durationMs: 0,
+        busyMs: 0,
+      },
+    };
+  }
+
+  addSpan(span: Span): void {
+    this.spanIndex.set(span.id, span);
+    this.trace.spans = [...this.spanIndex.values()];
+  }
+
+  finish(): Trace {
+    const endedAt = Date.now();
+    const validated = validateSpans(this.trace.spans);
+    return refreshTrace({
+      ...this.trace,
+      spans: validated.spans,
+      issues: [...this.trace.issues, ...validated.issues],
+      endedAt,
+    });
+  }
+}
+
+interface RunSummary {
+  id: string;
+  name: string;
+  harness: string;
+  startedAt: number;
+  endedAt: number | null;
+  totals: Trace["totals"];
+}
+
+async function listRuns(runsDir: string): Promise<RunSummary[]> {
+  let files: string[];
+  try {
+    files = await readdir(runsDir);
+  } catch {
+    return [];
+  }
+  const summaries: RunSummary[] = [];
+  for (const file of files) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const text = await readFile(join(runsDir, file), "utf8");
+      const trace = JSON.parse(text) as Trace;
+      summaries.push({
+        id: trace.id,
+        name: trace.name,
+        harness: trace.source?.harness ?? "unknown",
+        startedAt: trace.startedAt,
+        endedAt: trace.endedAt,
+        totals: trace.totals,
+      });
+    } catch {
+      continue;
+    }
+  }
+  summaries.sort((a, b) => b.startedAt - a.startedAt);
+  return summaries;
+}
+
+async function loadRun(runsDir: string, id: string): Promise<Trace | null> {
+  try {
+    const text = await readFile(join(runsDir, `${safeName(id)}.json`), "utf8");
+    return JSON.parse(text) as Trace;
+  } catch {
+    return null;
+  }
+}
+
+async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
+  await mkdir(runsDir, { recursive: true });
+  await writeFile(join(runsDir, `${safeName(trace.id)}.json`), JSON.stringify(trace, null, 2), "utf8");
+}
+
+function safeName(id: string): string {
+  return id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160);
+}
+
+async function serveStatic(res: ServerResponse, root: string, path: string): Promise<boolean> {
+  const relative = path === "/" ? "/index.html" : path;
+  const full = join(root, relative.replace(/^\/+/, ""));
+  if (!full.startsWith(resolve(root))) return false;
+
+  const contentTypes: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json",
+    ".png": "image/png",
+    ".woff2": "font/woff2",
+  };
+
+  for (const candidate of [full, join(root, "index.html")]) {
+    try {
+      const data = await readFile(candidate);
+      const ext = candidate.slice(candidate.lastIndexOf("."));
+      res.writeHead(200, { "content-type": contentTypes[ext] ?? "application/octet-stream" });
+      res.end(data);
+      return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+async function readJson<T>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new Error("body too large");
+    chunks.push(chunk as Buffer);
+  }
+  if (chunks.length === 0) return {} as T;
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as T;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+function broadcast(clients: Set<ServerResponse>, event: unknown): void {
+  const frame = `data: ${JSON.stringify(event)}\n\n`;
+  for (const client of clients) {
+    try {
+      client.write(frame);
+    } catch {
+      clients.delete(client);
+    }
+  }
+}
