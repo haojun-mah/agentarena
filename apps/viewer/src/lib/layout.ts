@@ -11,7 +11,7 @@ import type { TraceNode } from "../components/TraceNode.js";
  */
 
 export const NODE_WIDTH = 232;
-const NODE_HEIGHT = 68;
+export const NODE_HEIGHT = 68;
 
 export interface LayoutOptions {
   direction?: "TB" | "LR";
