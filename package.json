@@ -12,7 +12,7 @@
   "scripts": {
     "build": "pnpm -r --filter \"./packages/**\" run build && pnpm --filter @agentarena/viewer build",
     "serve": "node packages/server/dist/cli.js serve",
-    "arena": "node packages/server/dist/cli.js",
+    "arena": "node packages/arena/dist/cli.js",
     "dev": "pnpm run build && pnpm --parallel --filter @agentarena/server --filter @agentarena/viewer run dev",
     "test": "pnpm -r run test",
     "typecheck": "pnpm -r run typecheck"

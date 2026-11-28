@@ -1,0 +1,275 @@
+import { describe, expect, it } from "vitest";
+import { defaultResearchSpec, type SpecNode } from "@agentarena/schema";
+import { runSpec, type Drivers, type SearchResult } from "../src/runner.js";
+import { memorySink } from "../src/spans.js";
+import { renderTemplate } from "../src/template.js";
+
+const FOUND: SearchResult[] = [
+  { title: "A", url: "https://a.test/1", snippet: "alpha" },
+  { title: "B", url: "https://b.test/2", snippet: "beta" },
+];
+
+/** Records every prompt it was given, so tests can assert on wiring. */
+function fakeDrivers(overrides: Partial<Drivers> = {}): Drivers & { prompts: string[]; searches: string[] } {
+  const prompts: string[] = [];
+  const searches: string[] = [];
+  return {
+    prompts,
+    searches,
+    model: {
+      id: "fake-model",
+      async complete({ prompt }) {
+        prompts.push(prompt);
+        if (prompt.includes("search queries")) {
+          return { text: "first query\nsecond query", model: "fake-model" };
+        }
+        if (prompt.includes("Extract")) return { text: "found: alpha and beta", model: "fake-model" };
+        return { text: "final answer", model: "fake-model" };
+      },
+    },
+    search: {
+      id: "fake-search",
+      async search({ query }) {
+        searches.push(query);
+        return FOUND;
+      },
+    },
+    ...overrides,
+  };
+}
+
+describe("runSpec", () => {
+  it("runs the default research loop and returns the answer", async () => {
+    const drivers = fakeDrivers();
+    const sink = memorySink();
+    const result = await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "what is dagre",
+      drivers,
+      sink,
+      traceId: "t-run",
+    });
+
+    expect(result.answer).toBe("final answer");
+    // maxRounds 2 means the loop body runs twice.
+    expect(result.rounds).toBe(2);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("searches once per planned query, per round", async () => {
+    const drivers = fakeDrivers();
+    await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers,
+      sink: memorySink(),
+      traceId: "t",
+    });
+    // 2 queries planned x 2 rounds.
+    expect(drivers.searches).toEqual(["first query", "second query", "first query", "second query"]);
+  });
+
+  it("emits a span tree with the loop nesting its own work", async () => {
+    const sink = memorySink();
+    await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers: fakeDrivers(),
+      sink,
+      traceId: "t-nest",
+    });
+
+    const byId = new Map(sink.spans.map((s) => [s.id, s]));
+    const root = sink.spans.find((s) => s.parentId === null);
+    expect(root?.kind).toBe("agent");
+
+    const loops = sink.spans.filter((s) => s.kind === "loop");
+    expect(loops).toHaveLength(1);
+    expect(loops[0]?.parentId).toBe(root?.id ?? null);
+
+    // Per-query spans nest under their node's span, and that chain must reach
+    // the loop rather than skipping up to the root.
+    const retrievals = sink.spans.filter((s) => s.kind === "retrieval");
+    expect(retrievals.length).toBeGreaterThan(0);
+    for (const span of retrievals) {
+      let current = byId.get(span.parentId ?? "");
+      const chain: string[] = [];
+      while (current) {
+        chain.push(current.kind);
+        current = current.parentId ? byId.get(current.parentId) : undefined;
+      }
+      expect(chain).toContain("loop");
+    }
+  });
+
+  it("never runs a loop-body node outside the loop", async () => {
+    // Regression guard: the first implementation walked executionOrder and ran
+    // loop-body nodes at top level AND inside the loop, doubling every loop's
+    // work. Counting node spans is the cheapest way to catch it.
+    const sink = memorySink();
+    const result = await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers: fakeDrivers(),
+      sink,
+      traceId: "t-once",
+    });
+    // plan runs once; search + analyse run once per round (2 rounds).
+    const byNode = new Map<string, number>();
+    for (const span of sink.spans) {
+      const nodeId = span.attributes?.arenaNodeId;
+      if (typeof nodeId !== "string") continue;
+      if (span.kind === "retrieval" && span.name.startsWith("search: ")) continue; // per-query child
+      byNode.set(nodeId, (byNode.get(nodeId) ?? 0) + 1);
+    }
+    expect(byNode.get("plan-1")).toBe(1);
+    expect(byNode.get("output-1")).toBe(1);
+    expect(byNode.get("search-1")).toBe(2);
+    expect(byNode.get("analyse-1")).toBe(2);
+    // input + plan + (search + analyse) x 2 rounds + output
+    expect(result.nodesRun).toBe(1 + 1 + 2 * 2 + 1);
+  });
+
+  it("attributes every span to the spec node that produced it", async () => {
+    const sink = memorySink();
+    await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers: fakeDrivers(),
+      sink,
+      traceId: "t-attr",
+    });
+    const nodeIds = new Set(
+      sink.spans.map((s) => s.attributes?.arenaNodeId).filter((id): id is string => typeof id === "string"),
+    );
+    // Every spec node except the loop marker appears on a span, and the loop
+    // marker appears on its own span.
+    expect(nodeIds).toContain("plan-1");
+    expect(nodeIds).toContain("search-1");
+    expect(nodeIds).toContain("analyse-1");
+    expect(nodeIds).toContain("output-1");
+    expect(nodeIds).toContain("loop-1");
+  });
+
+  it("closes every span so no work is left mid-flight", async () => {
+    const sink = memorySink();
+    await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers: fakeDrivers(),
+      sink,
+      traceId: "t-closed",
+    });
+    for (const span of sink.spans) {
+      expect(span.end, `${span.id} left open`).not.toBeNull();
+      expect(span.status).not.toBe("running");
+      expect(span.end!).toBeGreaterThanOrEqual(span.start);
+    }
+  });
+
+  it("records a failed query without destroying the run", async () => {
+    const drivers = fakeDrivers({
+      search: {
+        id: "flaky",
+        async search({ query }) {
+          if (query === "first query") throw new Error("rate limited");
+          return FOUND;
+        },
+      },
+    });
+    const sink = memorySink();
+    const result = await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers,
+      sink,
+      traceId: "t-flaky",
+    });
+
+    expect(result.answer).toBe("final answer");
+    expect(result.errors).toContain("rate limited");
+    // One failed query span per round, plus the root span reporting that the
+    // run had errors -- a run whose child failed must not look clean.
+    const failedQueries = sink.spans.filter((s) => s.status === "error" && s.kind === "retrieval");
+    expect(failedQueries).toHaveLength(2);
+    expect(failedQueries[0]?.attributes?.error).toBe("rate limited");
+    const root = sink.spans.find((s) => s.parentId === null);
+    expect(root?.status).toBe("error");
+  });
+
+  it("refuses to run a spec whose loop has no rounds", async () => {
+    const spec = defaultResearchSpec(0);
+    const broken = {
+      ...spec,
+      nodes: spec.nodes.map((n) => (n.kind === "loop" ? { ...n, maxRounds: 0 } : n)),
+    };
+    await expect(
+      runSpec({ spec: broken, goal: "g", drivers: fakeDrivers(), sink: memorySink(), traceId: "t" }),
+    ).rejects.toThrow(/cannot run.*maxRounds/s);
+  });
+
+  it("honours an abort instead of running every round", async () => {
+    const controller = new AbortController();
+    const drivers = fakeDrivers({
+      search: {
+        id: "aborting",
+        async search() {
+          controller.abort(new Error("user stopped it"));
+          return FOUND;
+        },
+      },
+    });
+    const sink = memorySink();
+    await expect(
+      runSpec({
+        spec: defaultResearchSpec(0),
+        goal: "g",
+        drivers,
+        sink,
+        traceId: "t-abort",
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("user stopped it");
+    expect(sink.spans.filter((s) => s.kind === "loop")).toHaveLength(1);
+    expect(sink.spans.some((s) => s.status === "running")).toBe(false);
+  });
+});
+
+describe("renderTemplate", () => {
+  it("substitutes known variables", () => {
+    expect(renderTemplate("Q: {{goal}}", { goal: "why" })).toBe("Q: why");
+  });
+
+  it("leaves unknown variables visible instead of blanking them", () => {
+    // A typo should be visible in the prompt, not silently empty context.
+    expect(renderTemplate("{{goal}} {{typo}}", { goal: "why" })).toBe("why {{typo}}");
+  });
+
+  it("tolerates whitespace inside the braces", () => {
+    expect(renderTemplate("{{ goal }}", { goal: "x" })).toBe("x");
+  });
+
+  it("does not re-expand substituted values", () => {
+    // A model output containing {{goal}} must not be re-rendered.
+    expect(renderTemplate("{{input}}", { input: "{{goal}}", goal: "g" })).toBe("{{goal}}");
+  });
+});
+
+describe("SpecNode kinds", () => {
+  it("maps each kind to a span kind the viewer understands", async () => {
+    const sink = memorySink();
+    await runSpec({
+      spec: defaultResearchSpec(0),
+      goal: "g",
+      drivers: fakeDrivers(),
+      sink,
+      traceId: "t-kinds",
+    });
+    const kinds = new Set(sink.spans.map((s) => s.kind));
+    for (const kind of kinds) {
+      expect(["agent", "llm", "tool", "retrieval", "loop", "message", "node", "thinking", "error"]).toContain(
+        kind as string,
+      );
+    }
+  });
+});
