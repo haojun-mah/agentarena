@@ -216,4 +216,36 @@ describe("ancestorsOf / subtreeOf", () => {
   it("collects a subtree", () => {
     expect(subtreeOf("b", tree).map((s) => s.id)).toEqual(["b", "b1"]);
   });
+
+  it("orders children by start time, like the tree above it", () => {
+    const unsorted = [
+      span({ id: "p", start: 0, end: 100 }),
+      span({ id: "late", parentId: "p", start: 60, end: 70 }),
+      span({ id: "early", parentId: "p", start: 10, end: 20 }),
+    ];
+    expect(subtreeOf("p", unsorted).map((s) => s.id)).toEqual(["p", "early", "late"]);
+  });
+
+  it("survives a cyclic parent chain instead of recursing forever", () => {
+    const cyclic = [
+      span({ id: "a", start: 0, parentId: "b" }),
+      span({ id: "b", start: 1, parentId: "a" }),
+    ];
+    expect(subtreeOf("a", cyclic).map((s) => s.id)).toEqual(["a", "b"]);
+  });
+
+  it("stays linear on a wide, deep trace", () => {
+    // A 20k-span chain is where the old `spans.find` per node showed up as
+    // seconds of blocked main thread (20k * 20k comparisons). A generous bound
+    // keeps the test about the complexity, not the machine.
+    const chain: Span[] = [];
+    for (let i = 0; i < 20_000; i += 1) {
+      chain.push(span({ id: `s${i}`, parentId: i === 0 ? null : `s${i - 1}`, start: i, end: i + 1 }));
+    }
+    const startedAt = performance.now();
+    const got = subtreeOf("s0", chain);
+    const elapsed = performance.now() - startedAt;
+    expect(got).toHaveLength(20_000);
+    expect(elapsed).toBeLessThan(1500);
+  });
 });
