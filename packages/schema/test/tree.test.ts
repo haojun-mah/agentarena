@@ -10,7 +10,7 @@ import {
   subtreeOf,
   validateSpans,
 } from "../src/tree.js";
-import type { Span, Trace } from "../src/types.js";
+import { SPAN_KINDS, SPAN_STATUSES, type Span, type Trace } from "../src/types.js";
 
 function span(partial: Partial<Span> & Pick<Span, "id" | "start">): Span {
   return {
@@ -247,5 +247,39 @@ describe("ancestorsOf / subtreeOf", () => {
     const elapsed = performance.now() - startedAt;
     expect(got).toHaveLength(20_000);
     expect(elapsed).toBeLessThan(1500);
+  });
+});
+
+describe("validateSpans kind and status", () => {
+  it("flags a kind outside SPAN_KINDS but keeps the span", () => {
+    const { spans, issues } = validateSpans([
+      span({ id: "odd", kind: "telepathy" as never, start: 1 }),
+    ]);
+    const issue = issues.find((i) => i.code === "unknown-kind");
+    expect(issue).toBeDefined();
+    expect(issue?.severity).toBe("warning");
+    expect(issue?.spanId).toBe("odd");
+    expect(issue?.message).toContain("telepathy");
+    // Reporting is not dropping: the span still reaches the viewer.
+    expect(spans.map((s) => s.id)).toEqual(["odd"]);
+  });
+
+  it("flags a status outside SPAN_STATUSES but keeps the span", () => {
+    const { spans, issues } = validateSpans([
+      span({ id: "odd", status: "exploded" as never, start: 1 }),
+    ]);
+    const issue = issues.find((i) => i.code === "unknown-status");
+    expect(issue).toBeDefined();
+    expect(issue?.severity).toBe("warning");
+    expect(issue?.message).toContain("exploded");
+    expect(spans.map((s) => s.id)).toEqual(["odd"]);
+  });
+
+  it("accepts every kind and status the schema declares", () => {
+    const spans = SPAN_KINDS.map((kind, index) =>
+      span({ id: `k${index}`, kind, status: SPAN_STATUSES[index % SPAN_STATUSES.length]!, start: index + 1 }),
+    );
+    const { issues } = validateSpans(spans);
+    expect(issues.filter((i) => i.code === "unknown-kind" || i.code === "unknown-status")).toEqual([]);
   });
 });

@@ -6,7 +6,7 @@ import type {
   TraceIssue,
   TraceTotals,
 } from "./types.js";
-import { EMPTY_TOTALS, isTerminalStatus } from "./types.js";
+import { EMPTY_TOTALS, isTerminalStatus, SPAN_KINDS, SPAN_STATUSES } from "./types.js";
 
 /**
  * Tree algebra over the flat span list.
@@ -142,6 +142,10 @@ export function buildGraph(spans: readonly Span[], links: readonly { from: strin
   return { nodes, edges };
 }
 
+/** Fast membership check for a closed union of string literals. */
+const KIND_SET: ReadonlySet<string> = new Set(SPAN_KINDS);
+const STATUS_SET: ReadonlySet<string> = new Set(SPAN_STATUSES);
+
 /**
  * Validate a raw span list and repair what can be repaired without losing
  * information. Returns the same spans (never mutated) plus issues; consumers
@@ -189,6 +193,26 @@ export function validateSpans(spans: readonly Span[]): { spans: Span[]; issues: 
         code: "missing-timestamp",
         severity: "warning",
         message: `Span "${span.id}" has no usable start time`,
+        spanId: span.id,
+      });
+    }
+    // A kind or status outside the declared unions renders with no colour and no
+    // label, because the viewer's lookup tables are keyed by SpanKind/
+    // SpanStatus. Report it as a warning and keep the span: the text is still
+    // worth reading, and dropping it would hide the reason.
+    if (!KIND_SET.has(span.kind)) {
+      issues.push({
+        code: "unknown-kind",
+        severity: "warning",
+        message: `Span "${span.id}" has unknown kind "${String(span.kind)}"`,
+        spanId: span.id,
+      });
+    }
+    if (!STATUS_SET.has(span.status)) {
+      issues.push({
+        code: "unknown-status",
+        severity: "warning",
+        message: `Span "${span.id}" has unknown status "${String(span.status)}"`,
         spanId: span.id,
       });
     }

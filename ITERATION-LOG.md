@@ -166,3 +166,42 @@ cwd has no sessions" are no longer the same answer.
 - Tests added: new `packages/pi-trace/test/discover.test.ts` (7 cases covering
   listing order, filtered hit, filtered miss, prefix cwd, `decodeProjectDir`)
   and one case in `packages/server/test/server.test.ts`.
+
+## Iteration 5 — a span with an unknown kind or status was accepted in silence
+
+**Stage that promoted it:** run `run_mxeto6up_7fdf5566f0fc` (verdict pass, 3/3,
+score 0.88) → lesson `lesson_mxetob3c_c003c0b4ec60` (curate: merge) → evaluate
+case `spans-unknown-kind` plus all four re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v5**.
+
+**Problem.** `packages/schema/src/types.ts:161` declares
+`TraceIssueCode = … | "unknown-kind" | "unknown-status" …` and exports
+`SPAN_KINDS` and `SPAN_STATUSES`, but nothing imported either list and
+`validateSpans` never emitted those codes. Probed on the unmodified tree with
+`kind: "telepathy"` and `status: "exploded"`:
+
+    issues: []
+    accepted: s1:telepathy:ok,s2:llm:exploded
+
+The viewer looks spans up in `KIND_COLOR` / `KIND_LABEL`
+(`apps/viewer/src/lib/format.ts:76`, `:56`), both `Record<SpanKind, …>`, so an
+unknown value indexes to `undefined`: no colour, no label, and — because no issue
+was raised — nothing saying why. A declared diagnostic that is never emitted is
+worse than no diagnostic: it is a promise the trace cannot keep.
+
+**Change.** `packages/schema/src/tree.ts` — `KIND_SET` / `STATUS_SET` built from
+the exported `SPAN_KINDS` / `SPAN_STATUSES` (so the validator cannot drift from
+the type again), and two warning issues in the per-span loop that quote the
+offending value. The span is kept: reporting is not dropping, and the text is
+still worth reading.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 94 passed, 2 failed
+  (`flags a kind outside SPAN_KINDS but keeps the span`,
+  `flags a status outside SPAN_STATUSES but keeps the span`).
+- Candidate arm: exit 0 — 96 passed, 0 failed; typecheck exit 0.
+- Third test, `accepts every kind and status the schema declares`, passes in both
+  arms by design: it pins that widening the validator does not start rejecting
+  legitimate spans.
+- Tests added: `packages/schema/test/tree.test.ts` → `describe("validateSpans
+  kind and status")`.
