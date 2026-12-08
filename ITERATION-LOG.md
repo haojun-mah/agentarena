@@ -127,3 +127,42 @@ one succeeds exactly once.
   exit 0.
 - Tests added: `packages/server/test/server.test.ts` → the four
   `client faults are 4xx, not 500` cases.
+
+## Iteration 4 — a cwd filter that silently returned another project's session
+
+**Stage that promoted it:** run `run_mxethd2x_267930da182f` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxethio3_a4141eb37f2b` → evaluate case
+`session-cwd-filter` plus all three re-executed suite cases (4 cases, all 0.50 →
+0.95, no critical regression) → `promote --approve` → **brain v4**.
+
+**Problem.** `packages/pi-trace/src/discover.ts` documents `newestSessionFile`
+as "pick the newest session file for a cwd", but its cwd branch ended
+`return (matches[0] ?? files[0])!.file` — with no match it returned the globally
+newest file, which belongs to a *different* project. The viewer's "open this
+directory's latest run" therefore opened someone else's trace, and nothing in
+the response said the filter had matched nothing. Two smaller defects rode
+along: the scan broke after five matches instead of stopping at the first match
+in already-mtime-ordered input, and `readFirstLine` read a fixed 4 KiB window,
+so a header longer than that was truncated into an unparseable line.
+
+**Change.** `packages/pi-trace/src/discover.ts` — the cwd branch returns the
+first session whose header cwd matches exactly (files are already newest-first)
+and `null` when none does; a `sessionCwd()` helper treats an unreadable header as
+"not a match" instead of a bogus hit; `readFirstLine` grows its window 4 KiB →
+1 MiB until it finds the newline. `packages/server/src/server.ts` —
+`/api/sessions/newest` reports `{ file: null, cwd, matched: false }` on a
+filtered miss and `matched: true` on a hit, so "no sessions at all" and "this
+cwd has no sessions" are no longer the same answer.
+
+**Evidence.**
+- Baseline arm (both source files stashed, new tests present): `pnpm -r --no-bail
+  run test` exit 1 — 90 passed, 3 failed: the two `newestSessionFile` cases
+  (`returns null instead of another project's session when the cwd has none`,
+  `does not match a cwd that is only a prefix of another`) and the server case
+  (`says when a cwd filter matched nothing, rather than a neighbouring
+  session`).
+- Candidate arm: `pnpm -r run test` exit 0 — 93 passed, 0 failed; typecheck
+  exit 0.
+- Tests added: new `packages/pi-trace/test/discover.test.ts` (7 cases covering
+  listing order, filtered hit, filtered miss, prefix cwd, `decodeProjectDir`)
+  and one case in `packages/server/test/server.test.ts`.

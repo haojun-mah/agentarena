@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Span } from "@agentarena/schema";
@@ -43,6 +43,28 @@ async function json(path: string, init?: RequestInit): Promise<{ status: number;
     // keep the raw text for HTML/static responses
   }
   return { status: response.status, body };
+}
+
+/** A second server rooted at a fixture sessions dir; returns its fetch + close. */
+async function startServerProbe(sessionsRoot: string) {
+  const probeDir = await mkdtemp(join(tmpdir(), "agentarena-probe-"));
+  const probe = await startServer({ port: 0, dataDir: probeDir, host: "127.0.0.1", sessionsRoot });
+  const get = (async (path: string) => {
+    const response = await fetch(`${probe.url}${path}`);
+    const text = await response.text();
+    let body: any = text;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // raw text is fine
+    }
+    return { status: response.status, body };
+  }) as ((path: string) => Promise<{ status: number; body: any }>) & { close: () => Promise<void> };
+  get.close = async () => {
+    await probe.close();
+    await rm(probeDir, { recursive: true, force: true });
+  };
+  return get;
 }
 
 const post = (path: string, payload: unknown): RequestInit => ({
@@ -176,6 +198,40 @@ describe("session loading", () => {
   it("404s for a missing session file", async () => {
     const response = await json("/api/sessions/load", post("/api/sessions/load", { file: "/nope/nothing.jsonl" }));
     expect(response.status).toBe(404);
+  });
+
+  it("says when a cwd filter matched nothing, rather than a neighbouring session", async () => {
+    // Regression guard: /api/sessions/newest used to answer with the globally
+    // newest session whenever no file matched ?cwd=, so the viewer's "open this
+    // directory's latest run" quietly opened another project's trace.
+    const root = await mkdtemp(join(tmpdir(), "agentarena-sessions-"));
+    const dir = join(root, "--projects-other--");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "other.jsonl"),
+      `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/projects/other" })}\n`,
+      "utf8",
+    );
+
+    const newest = await startServerProbe(root);
+    try {
+      const miss = await newest("/api/sessions/newest?cwd=/projects/wanted");
+      expect(miss.status).toBe(200);
+      expect(miss.body.file).toBeNull();
+      expect(miss.body.matched).toBe(false);
+
+      const hit = await newest("/api/sessions/newest?cwd=/projects/other");
+      expect(hit.body.file).toMatch(/other\.jsonl$/);
+      expect(hit.body.matched).toBe(true);
+
+      // No filter at all still means "newest anywhere", unchanged.
+      const unfiltered = await newest("/api/sessions/newest");
+      expect(unfiltered.body.file).toMatch(/other\.jsonl$/);
+      expect(unfiltered.body.matched).toBeUndefined();
+    } finally {
+      await newest.close();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

@@ -129,8 +129,18 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
 
     if (path === "/api/sessions/newest" && req.method === "GET") {
       const cwd = url.searchParams.get("cwd") ?? undefined;
-      const file = await newestSessionFile({ ...(options.sessionsRoot ? { root: options.sessionsRoot } : {}), ...(cwd ? { cwd } : {}) });
-      sendJson(res, 200, { file });
+      const file = await newestSessionFile({
+        ...(options.sessionsRoot ? { root: options.sessionsRoot } : {}),
+        ...(cwd ? { cwd } : {}),
+      });
+      // A missing session is not an error, but a filtered miss is not the same
+      // answer as "there are no sessions at all": say which one happened so a
+      // caller can tell an empty root from a cwd that has no sessions yet.
+      if (!file) {
+        sendJson(res, 200, { file: null, ...(cwd ? { cwd, matched: false } : {}) });
+        return;
+      }
+      sendJson(res, 200, { file, ...(cwd ? { cwd, matched: true } : {}) });
       return;
     }
 

@@ -101,6 +101,12 @@ export async function loadSessionTrace(file: string, options: LoadOptions = {}):
 /**
  * Pick the newest session file for a cwd (or globally).
  * Used by the viewer's "open most recent run" and by CLI output.
+ *
+ * The cwd filter is a filter, not a hint: when it is given and no session in
+ * any project has that header cwd, the answer is `null`. It used to fall back
+ * to `files[0]` — the globally newest file — so a viewer asking for this
+ * directory's latest run silently opened a different project's session, and
+ * nothing in the result said the filter had matched nothing.
  */
 export async function newestSessionFile(
   options: { root?: string; cwd?: string } = {},
@@ -109,30 +115,47 @@ export async function newestSessionFile(
   if (files.length === 0) return null;
   if (!options.cwd) return files[0]!.file;
 
-  const matches: SessionFileInfo[] = [];
+  // Files are mtime-ordered newest first, so the first header match is the
+  // newest match: no need to scan the rest, and no need to keep a top-5 list.
   for (const candidate of files) {
-    try {
-      const firstLine = await readFirstLine(candidate.file);
-      if (!firstLine) continue;
-      const parsed = JSON.parse(firstLine) as { cwd?: string };
-      if (parsed.cwd === options.cwd) matches.push(candidate);
-    } catch {
-      continue;
-    }
-    if (matches.length >= 5) break;
+    if ((await sessionCwd(candidate.file)) === options.cwd) return candidate.file;
   }
-  return (matches[0] ?? files[0])!.file;
+  return null;
 }
+
+/** The cwd recorded in a session file's header, or null if unreadable. */
+async function sessionCwd(file: string): Promise<string | null> {
+  try {
+    const firstLine = await readFirstLine(file);
+    if (!firstLine) return null;
+    const parsed = JSON.parse(firstLine) as { cwd?: unknown };
+    return typeof parsed.cwd === "string" ? parsed.cwd : null;
+  } catch {
+    // A truncated or half-written header is not a match; the next file may be.
+    return null;
+  }
+}
+
+const MAX_HEADER_BYTES = 1024 * 1024;
 
 async function readFirstLine(file: string): Promise<string | null> {
   const { open } = await import("node:fs/promises");
   const handle = await open(file, "r");
   try {
-    const buffer = Buffer.alloc(4096);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
-    const newline = text.indexOf("\n");
-    return newline === -1 ? text : text.slice(0, newline);
+    // A session header can exceed one small read (long cwd, extra fields), so
+    // grow the window until the newline is found rather than truncating the
+    // line and failing to parse a header that was perfectly good.
+    let window = 4096;
+    for (;;) {
+      const buffer = Buffer.alloc(window);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      if (bytesRead === 0) return null;
+      const text = buffer.subarray(0, bytesRead).toString("utf8");
+      const newline = text.indexOf("\n");
+      if (newline !== -1) return text.slice(0, newline);
+      if (bytesRead < window || window >= MAX_HEADER_BYTES) return text;
+      window = Math.min(window * 4, MAX_HEADER_BYTES);
+    }
   } finally {
     await handle.close();
   }
