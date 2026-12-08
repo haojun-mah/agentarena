@@ -233,6 +233,32 @@ describe("session loading", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("lists the cwd each session header recorded, not the decoded directory name", async () => {
+    // The project directory name is a lossy encoding (it maps `-` in a real path
+    // to the same `-` it uses for `/`), so the sidebar used to label a project
+    // with a path that never existed. /api/sessions now carries the header cwd.
+    const root = await mkdtemp(join(tmpdir(), "agentarena-sessions-"));
+    const dir = join(root, "--home-u-small-fish--");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "a.jsonl"),
+      `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/home/u/small-fish" })}\n`,
+      "utf8",
+    );
+
+    const get = await startServerProbe(root);
+    try {
+      const { status, body } = await get("/api/sessions");
+      expect(status).toBe(200);
+      expect(body.sessions).toHaveLength(1);
+      expect(body.sessions[0].cwd).toBe("/home/u/small-fish");
+      expect(body.sessions[0].cwdGuess).toBe("/home/u/small/fish");
+    } finally {
+      await get.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("static viewer", () => {

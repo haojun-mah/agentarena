@@ -122,7 +122,10 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
 
     // --- sessions ------------------------------------------------------------
     if (path === "/api/sessions" && req.method === "GET") {
-      const files = await listSessionFiles(options.sessionsRoot);
+      // withCwd: the directory name is a lossy encoding (it cannot express a
+      // `-` in a path), so the sidebar shows the path the session itself
+      // recorded. One header read per project directory, not per file.
+      const files = await listSessionFiles(options.sessionsRoot, { withCwd: true });
       sendJson(res, 200, { root: options.sessionsRoot ?? null, sessions: files });
       return;
     }

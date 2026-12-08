@@ -363,3 +363,50 @@ Re-probed: `no kind -> 400 span at index 0 (s1) has unknown kind "undefined"`,
   fixed before recording evidence: the atomicity check first read
   `GET /api/runs/<liveId>`, which 404s because a live run only reaches disk at
   `finish`; it now finishes the run, then reads it back.
+
+---
+
+## Iteration 9 — the sidebar labelled every project with a path that does not exist
+
+**Stage that promoted it:** run `run_mxeuavxp_8bba850a7d7a` (verdict pass, 3/3
+checks, score 0.90) → lesson `lesson_mxeub1ta_72e209f6a5b9` → evaluate case
+`session-cwd-label` (baseline fail 0.50 → candidate pass 0.95, delta +0.450, no
+critical regression; all 8 earlier suite cases still pass) → `promote --approve`
+→ **brain v9**.
+
+**Problem.** pi stores one session directory per cwd with both `/` and a literal
+`-` written as `-`, so the directory name is not reversible.
+`packages/pi-trace/src/discover.ts:31` `decodeProjectDir` turned *every* `-`
+into `/`, and `apps/viewer/src/components/Sidebar.tsx:152` used that as the
+heading of each project group. On this machine
+`--home-haojunsecondbrain-.orca-bots-small-fish-delegate--` is a real project at
+`/home/ha…/.orca/bots/small-fish-delegate`, and the sidebar advertised
+`/home/ha…/.orca/bots/small/fish/delegate` — a path that has never existed.
+Measured over the 33 session files under `~/.pi/agent/sessions`: **23 decoded to
+a path different from the cwd their own header records**; 0 headers were
+unreadable. The correct value was already being read by `sessionCwd`
+(discover.ts:126) for the `?cwd=` filter; the listing never asked for it.
+
+**Change.** `listSessionFiles(root, { withCwd })` now attaches the header `cwd`
+(`SessionFileInfo.cwd?: string | null`), reading one header per project
+directory rather than per file (12 opens instead of 33 here) and retrying a
+truncated first file against its siblings; `decodeProjectDir` is documented as a
+lossy fallback. `GET /api/sessions` (`packages/server/src/server.ts:124`) asks
+for `withCwd`. The viewer type gains `cwd?: string | null` and the sidebar labels
+a group with `sessionCwdLabel(file) = file.cwd ?? file.cwdGuess`.
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): exit 1 — 112 passed,
+  4 failed: the three new `pi-trace` tests (`reports the header cwd instead of
+  the lossy directory decode`, `reports null when a project has no readable
+  header`, `falls back to a sibling's cwd when the first header is unreadable`)
+  and the new server test (`lists the cwd each session header recorded, not the
+  decoded directory name`); the failures read `expected undefined to be
+  '/home/u/small-fish'`.
+- Candidate arm: exit 0 — 116 passed, 0 failed; build + typecheck exit 0.
+- Real-machine probe over the actual session root with the built package:
+  `files=33 disagreements=23 nullCwd=0` before the fix was consumed by the
+  sidebar; after the change every group label is the header cwd.
+- Five regression tests: 4 in `packages/pi-trace/test/discover.test.ts`
+  (including `is lossy for a path that contains a dash`, which pins the
+  documented limitation) and 1 in `packages/server/test/server.test.ts`.

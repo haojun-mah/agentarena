@@ -84,9 +84,50 @@ describe("newestSessionFile", () => {
   });
 });
 
+describe("listSessionFiles withCwd", () => {
+  it("reports the header cwd instead of the lossy directory decode", async () => {
+    // `--home-u-small-fish--` decodes to "/home/u/small/fish", which does not
+    // exist: the encoding maps `-` in a real path to the same `-` it uses for
+    // `/`. The header is the only source that knows the truth.
+    await writeSession("--home-u-small-fish--", "a.jsonl", { cwd: "/home/u/small-fish" });
+    const [file] = await listSessionFiles(root, { withCwd: true });
+    expect(file?.cwdGuess).toBe("/home/u/small/fish");
+    expect(file?.cwd).toBe("/home/u/small-fish");
+  });
+
+  it("leaves cwd out unless it is asked for", async () => {
+    await writeSession("--home-u-code--", "a.jsonl", { cwd: "/home/u/code" });
+    const [file] = await listSessionFiles(root);
+    expect(file?.cwd).toBeUndefined();
+  });
+
+  it("reports null when a project has no readable header", async () => {
+    await writeSession("--home-u-broken--", "a.jsonl", {});
+    const [file] = await listSessionFiles(root, { withCwd: true });
+    expect(file?.cwd).toBeNull();
+    expect(file?.cwdGuess).toBe("/home/u/broken");
+  });
+
+  it("falls back to a sibling's cwd when the first header is unreadable", async () => {
+    // listSessionFiles returns newest first, so make the unreadable one newest.
+    await writeSession("--home-u-mixed--", "good.jsonl", { cwd: "/home/u/mixed" }, 5_000);
+    const broken = await writeSession("--home-u-mixed--", "truncated.jsonl", {});
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(broken, '{"type":"session","cwd":"\n', "utf8");
+    const files = await listSessionFiles(root, { withCwd: true });
+    expect(files.map((f) => f.cwd)).toEqual(["/home/u/mixed", "/home/u/mixed"]);
+  });
+});
+
 describe("decodeProjectDir", () => {
   it("decodes the encoded project directory", () => {
     expect(decodeProjectDir("--home-user-code-demo--")).toBe("/home/user/code/demo");
     expect(decodeProjectDir("--")).toBe("/");
+  });
+
+  it("is lossy for a path that contains a dash", () => {
+    // Documented, not fixed: the encoding cannot distinguish `/` from `-`, so
+    // this is why callers must prefer the header cwd for display.
+    expect(decodeProjectDir("--home-u-small-fish--")).toBe("/home/u/small/fish");
   });
 });

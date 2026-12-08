@@ -21,22 +21,55 @@ export interface SessionFileInfo {
   file: string;
   /** Encoded project directory name, e.g. `--home-user-code-demo--`. */
   project: string;
-  /** Best-effort cwd; taken from the file name encoding until the header is read. */
+  /**
+   * Best-effort cwd decoded from the directory name. Lossy by construction: the
+   * encoding maps both `/` and `-` to `-`, so `/home/me/my-project` and
+   * `/home/me/my/project` share a directory name and only the header knows
+   * which one this is. Prefer `cwd` when it was read; use this as a label only.
+   */
   cwdGuess: string;
+  /** cwd recorded in the session header, present only when it was read. */
+  cwd?: string | null;
   sessionId: string;
   mtimeMs: number;
   sizeBytes: number;
 }
 
+/**
+ * Decode a project directory name into a path for display.
+ *
+ * This cannot be exact: pi encodes `-` (a real character in many directory
+ * names) the same way as the `/` separator, so every hyphen becomes a
+ * separator and any path containing a dash decodes to a path that does not
+ * exist. That is why session files are grouped by their header cwd when one is
+ * available and this is used only as a fallback label.
+ */
 export function decodeProjectDir(dirName: string): string {
   const trimmed = dirName.replace(/^--/, "").replace(/--$/, "");
   if (!trimmed) return "/";
   return `/${trimmed.replace(/-/g, "/")}`;
 }
 
-/** List every session file under a root, newest first. Cheap: stats only, no parsing. */
-export async function listSessionFiles(root = defaultSessionsRoot()): Promise<SessionFileInfo[]> {
+/**
+ * List every session file under a root, newest first. Cheap: stats only, no
+ * parsing, unless `withCwd` asks for the header cwd.
+ *
+ * With `withCwd` the header of one file per project directory is read and its
+ * cwd is attached to every file in that directory: sessions are written under
+ * one directory per cwd, and a header read per file would cost 33 opens where
+ * one per project costs 12. A file whose header is unreadable falls back to a
+ * sibling's cwd, and only a project with no readable header anywhere keeps
+ * `cwd: null` (the caller then shows `cwdGuess`).
+ */
+export async function listSessionFiles(
+  root = defaultSessionsRoot(),
+  options: { withCwd?: boolean } = {},
+): Promise<SessionFileInfo[]> {
   const out: SessionFileInfo[] = [];
+  // project -> cwd, filled on first readable header. Absent means "not yet
+  // known", which is different from a project where every header was unreadable
+  // (stored as null so each file is not retried against the same bad neighbour).
+  const cwdByProject = new Map<string, string | null>();
   let projects: string[];
   try {
     projects = await readdir(root);
@@ -58,10 +91,24 @@ export async function listSessionFiles(root = defaultSessionsRoot()): Promise<Se
       try {
         const info = await stat(full);
         if (!info.isFile()) continue;
+        let cwd: string | null | undefined;
+        if (options.withCwd) {
+          const known = cwdByProject.get(project);
+          if (known === undefined) {
+            cwdByProject.set(project, await sessionCwd(full));
+          } else if (known === null) {
+            // The first file we tried was truncated; keep looking, but do not
+            // reopen a file we already gave up on once a sibling answered.
+            const found = await sessionCwd(full);
+            if (found !== null) cwdByProject.set(project, found);
+          }
+          cwd = cwdByProject.get(project);
+        }
         out.push({
           file: full,
           project,
           cwdGuess: decodeProjectDir(project),
+          ...(options.withCwd ? { cwd: cwd ?? null } : {}),
           sessionId: file.replace(/\.jsonl$/, ""),
           mtimeMs: info.mtimeMs,
           sizeBytes: info.size,
