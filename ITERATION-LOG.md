@@ -410,3 +410,61 @@ a group with `sessionCwdLabel(file) = file.cwd ?? file.cwdGuess`.
 - Five regression tests: 4 in `packages/pi-trace/test/discover.test.ts`
   (including `is lossy for a path that contains a dash`, which pins the
   documented limitation) and 1 in `packages/server/test/server.test.ts`.
+## Iteration 10 — a run that could not be read back was reported as a run that never existed
+
+**Stage that promoted it:** run `run_mxeule3v_23313a9a3f20` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxeulhdj_9db9cd7fa2f8` (curate: merge) → evaluate
+case `run-read-back` plus all nine re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v10**.
+
+**Problem.** `packages/server/src/server.ts` had one helper for reading a saved
+run and its entire error handling was `catch { return null }`. That collapses
+two different facts — *there is no such file* and *the file is there and will not
+parse* — into one `null`, which the route answered as `404 run_not_found`. A
+process killed between `writeFile`'s open and close leaves a truncated JSON file
+under the run's real name, so the server then pointed the operator at their URL
+instead of at the interrupted write. `listRuns` failed in the other direction:
+its `catch { continue }` skipped unparseable files silently, so the run vanished
+from the sidebar with the file still sitting on disk and nothing anywhere saying
+why. The write half had the same shape — `saveTrace` wrote in place with a single
+`writeFile`, which is both how a reader can observe a prefix of the JSON and how
+the truncated files above get made.
+
+Probed on the unmodified tree, good run and truncated file in the same directory:
+
+    GET /api/runs      -> 200 {"runs":[{"id":"good",...}]}   # bad.json silently absent
+    GET /api/runs/bad  -> 404 {"error":"run_not_found","id":"bad"}
+
+**Change.** `loadRun` returns `{ trace }` or `{ problem: "missing" | "unreadable",
+message }`; the route answers `404 run_not_found` for the first and
+`500 run_unreadable` naming the file for the second. `listRuns` returns
+`{ runs, unreadable }` and `GET /api/runs` carries `unreadable` (omitted entirely
+when every file reads back, so the normal response is unchanged). `saveTrace`
+writes a sibling `.name.json.<pid>.<ts>.tmp`, fsyncs it, then renames — atomic
+within a directory — and removes the temp file if the rename fails.
+
+Re-probed on the patched tree:
+
+    GET /api/runs      -> 200 {"runs":[good], "unreadable":[{"file":"bad.json","message":"bad.json: ..."}]}
+    GET /api/runs/bad  -> 500 {"error":"run_unreadable","id":"bad","message":"could not parse .../bad.json: ..."}
+    runs dir after a live run finishes -> bad.json,good.json     (no .tmp left behind)
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): exit 1 — 121 passed,
+  2 failed: `answers 500 for a truncated file instead of 404 run_not_found`
+  (`AssertionError: expected 404 to be 500`) and `lists the runs it can read and
+  names the ones it cannot`. Typecheck exit 0 in both arms.
+- Candidate arm: exit 0 — 123 passed, 0 failed.
+- One real gap was caught while writing the tests and fixed in the source, not
+  the test: the `unreadable` entry carried the bare JSON parse error
+  (`Expected ',' or '}' after property value in JSON at position 14`), which says
+  what went wrong but not *which* of a hundred runs it happened to. `listRuns`
+  now prefixes `file: `, and the test asserts on the file name.
+- Seven regression tests in `packages/server/test/server.test.ts`: two describes
+  (`a stored run that cannot be read back`, `saving a run is atomic`) covering
+  the 500-vs-404 split, the unreadable list and its absence on a clean
+  directory, delete-404, no leftover `.tmp`, and a direct read of the on-disk
+  file proving it parses with all 20 spans.
+
+---
+

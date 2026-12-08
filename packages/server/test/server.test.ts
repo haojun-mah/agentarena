@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Span } from "@agentarena/schema";
@@ -424,5 +424,115 @@ describe("live span ingest rejects what is not a span", () => {
     );
     expect(accepted.status).toBe(202);
     expect(accepted.body.accepted).toBe(2);
+  });
+});
+
+describe("a stored run that cannot be read back", () => {
+  /** A run object good enough for POST /api/runs, which only checks shape. */
+  function trace(id: string) {
+    return {
+      id,
+      name: `run ${id}`,
+      startedAt: 1000,
+      endedAt: 2000,
+      source: { harness: "test" },
+      spans: [],
+      links: [],
+      issues: [],
+      totals: {
+        spanCount: 0,
+        llmCalls: 0,
+        toolCalls: 0,
+        errors: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cost: 0,
+        durationMs: 0,
+        busyMs: 0,
+      },
+    };
+  }
+
+  it("answers 500 for a truncated file instead of 404 run_not_found", async () => {
+    // What a crash between write and rename leaves behind: the run was listed,
+    // so a 404 here points the operator at their URL instead of the bad file.
+    await mkdir(join(dataDir, "runs"), { recursive: true });
+    await writeFile(join(dataDir, "runs", "broken.json"), '{"id":"broken","name":"brok', "utf8");
+
+    const { status, body } = await json("/api/runs/broken");
+    expect(status).toBe(500);
+    expect(body.error).toBe("run_unreadable");
+    expect(String(body.message)).toContain("broken.json");
+  });
+
+  it("still answers 404 for a run that was never written", async () => {
+    const { status, body } = await json("/api/runs/never-existed");
+    expect(status).toBe(404);
+    expect(body.error).toBe("run_not_found");
+  });
+
+  it("lists the runs it can read and names the ones it cannot", async () => {
+    await json("/api/runs", post("/api/runs", trace("readable")));
+    await writeFile(join(dataDir, "runs", "broken.json"), '{"id":"broken"', "utf8");
+
+    const { status, body } = await json("/api/runs");
+    expect(status).toBe(200);
+    expect(body.runs.map((r: { id: string }) => r.id)).toEqual(["readable"]);
+    // Silently dropping the file is how a run disappears from the sidebar with
+    // no explanation: the file is there, the list is shorter, nothing says why.
+    expect(body.unreadable).toHaveLength(1);
+    expect(body.unreadable[0].file).toBe("broken.json");
+    expect(String(body.unreadable[0].message)).toContain("broken.json");
+  });
+
+  it("omits the unreadable field entirely when every run reads back", async () => {
+    await json("/api/runs", post("/api/runs", trace("fine")));
+    const { body } = await json("/api/runs");
+    expect(body.runs.map((r: { id: string }) => r.id)).toEqual(["fine"]);
+    expect(body).not.toHaveProperty("unreadable");
+  });
+
+  it("answers 404 on delete of a run that is not there, and removes one that is", async () => {
+    const missing = await json("/api/runs/ghost", { method: "DELETE" });
+    expect(missing.status).toBe(404);
+
+    await json("/api/runs", post("/api/runs", trace("doomed")));
+    const deleted = await json("/api/runs/doomed", { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect((await json("/api/runs/doomed")).status).toBe(404);
+  });
+});
+
+describe("saving a run is atomic", () => {
+  it("leaves no temporary file behind and stores exactly one file per run", async () => {
+    // Write a live run and finish it: the write path used by the arena itself.
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "atomic" }));
+    const runId = started.body.runId as string;
+    await json(`/api/runs/${runId}/spans`, post(`/api/runs/${runId}/spans`, [span({ id: "s" })]));
+    const finished = await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    expect(finished.status).toBe(200);
+
+    const files = await readdir(join(dataDir, "runs"));
+    // A `.name.json.<pid>.<ts>.tmp` left in the directory is a write that did
+    // not complete, and it would be listed as a run by anything reading *.json.
+    expect(files.filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(files).toEqual([`${finished.body.id}.json`]);
+  });
+
+  it("never exposes a partially written run: the file is complete when it appears", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "atomic2" }));
+    const runId = started.body.runId as string;
+    for (let i = 0; i < 20; i++) {
+      await json(`/api/runs/${runId}/spans`, post(`/api/runs/${runId}/spans`, [span({ id: `s${i}` })]));
+    }
+    const finished = await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    const traceId = finished.body.id as string;
+
+    // Read the file directly, bypassing the server: whatever is on disk under
+    // the real name must parse, which is the property the temp+rename buys.
+    const raw = await readFile(join(dataDir, "runs", `${traceId}.json`), "utf8");
+    expect(() => JSON.parse(raw)).not.toThrow();
+    expect(JSON.parse(raw).spans).toHaveLength(20);
   });
 });

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { Span, Trace } from "@agentarena/schema";
 import { refreshTrace, SPAN_KINDS, SPAN_STATUSES, validateSpans } from "@agentarena/schema";
@@ -167,8 +167,8 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
 
     // --- runs ----------------------------------------------------------------
     if (path === "/api/runs" && req.method === "GET") {
-      const runs = await listRuns(runsDir);
-      sendJson(res, 200, { runs });
+      const { runs, unreadable } = await listRuns(runsDir);
+      sendJson(res, 200, { runs, ...(unreadable.length ? { unreadable } : {}) });
       return;
     }
 
@@ -188,12 +188,19 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
     const runMatch = path.match(/^\/api\/runs\/([^/]+)$/);
     if (runMatch && req.method === "GET") {
       const id = readId(runMatch[1]!);
-      const trace = await loadRun(runsDir, id);
-      if (!trace) {
+      const loaded = await loadRun(runsDir, id);
+      // A file that exists but will not parse is not a missing run, and saying
+      // so is the only way an operator learns that a write was interrupted: the
+      // viewer used to show "no such run" for a file sitting right there.
+      if (loaded.problem === "missing") {
         sendJson(res, 404, { error: "run_not_found", id });
         return;
       }
-      sendJson(res, 200, { trace });
+      if (loaded.problem === "unreadable") {
+        sendJson(res, 500, { error: "run_unreadable", id, message: loaded.message });
+        return;
+      }
+      sendJson(res, 200, { trace: loaded.trace });
       return;
     }
     if (runMatch && req.method === "DELETE") {
@@ -357,14 +364,21 @@ interface RunSummary {
   totals: Trace["totals"];
 }
 
-async function listRuns(runsDir: string): Promise<RunSummary[]> {
+/** A saved run on disk that cannot be read back, reported instead of skipped. */
+export interface UnreadableRun {
+  file: string;
+  message: string;
+}
+
+async function listRuns(runsDir: string): Promise<{ runs: RunSummary[]; unreadable: UnreadableRun[] }> {
   let files: string[];
   try {
     files = await readdir(runsDir);
   } catch {
-    return [];
+    return { runs: [], unreadable: [] };
   }
   const summaries: RunSummary[] = [];
+  const unreadable: UnreadableRun[] = [];
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
     try {
@@ -378,26 +392,51 @@ async function listRuns(runsDir: string): Promise<RunSummary[]> {
         endedAt: trace.endedAt,
         totals: trace.totals,
       });
-    } catch {
-      continue;
+    } catch (error) {
+      // Skipping silently is how a run disappears from the sidebar with no
+      // explanation: the file is there, the list is shorter, and nothing says
+      // why. Name it -- a JSON parse error alone ("Expected ',' or '}' after
+      // property value in JSON at position 14") says what went wrong but not
+      // which of a hundred runs it happened to.
+      unreadable.push({ file, message: `${file}: ${(error as Error).message}` });
     }
   }
   summaries.sort((a, b) => b.startedAt - a.startedAt);
-  return summaries;
+  return { runs: summaries, unreadable };
 }
 
-async function loadRun(runsDir: string, id: string): Promise<Trace | null> {
+type LoadResult =
+  | { trace: Trace; problem?: undefined; message?: undefined }
+  | { trace?: undefined; problem: "missing" | "unreadable"; message?: string };
+
+/**
+ * Read a saved run, distinguishing "there is no such file" from "the file is
+ * there and cannot be parsed".
+ *
+ * Both used to collapse into `null` -> 404 run_not_found. A process killed
+ * between write and rename leaves a truncated file, and the next request then
+ * reported that the run had never existed -- pointing the operator at their URL
+ * instead of at the interrupted write.
+ */
+async function loadRun(runsDir: string, id: string): Promise<LoadResult> {
+  const file = join(runsDir, `${safeName(id)}.json`);
+  let text: string;
   try {
-    const text = await readFile(join(runsDir, `${safeName(id)}.json`), "utf8");
-    return JSON.parse(text) as Trace;
-  } catch {
-    return null;
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { problem: "missing" };
+    return { problem: "unreadable", message: `could not read ${file}: ${(error as Error).message}` };
+  }
+  try {
+    return { trace: JSON.parse(text) as Trace };
+  } catch (error) {
+    return { problem: "unreadable", message: `could not parse ${file}: ${(error as Error).message}` };
   }
 }
 
 /** Remove a saved run; false when there was nothing to remove. */
 async function deleteRun(runsDir: string, id: string): Promise<boolean> {
-  const { rm } = await import("node:fs/promises");
   try {
     await rm(join(runsDir, `${safeName(id)}.json`), { force: false });
     return true;
@@ -406,9 +445,34 @@ async function deleteRun(runsDir: string, id: string): Promise<boolean> {
   }
 }
 
+/**
+ * Write a run so a reader never observes a half-written file.
+ *
+ * Writing in place means a process killed mid-write leaves a truncated JSON file
+ * under the run's real name, and every later GET answers "no such run" for a run
+ * that is listed on disk. Write a sibling temp file, flush it, then rename: a
+ * rename within one directory is atomic, so readers see the old file or the new
+ * one, never a prefix of either.
+ */
 async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
   await mkdir(runsDir, { recursive: true });
-  await writeFile(join(runsDir, `${safeName(trace.id)}.json`), JSON.stringify(trace, null, 2), "utf8");
+  const target = join(runsDir, `${safeName(trace.id)}.json`);
+  const temp = join(runsDir, `.${safeName(trace.id)}.json.${process.pid}.${Date.now()}.tmp`);
+  const handle = await open(temp, "w");
+  try {
+    await handle.writeFile(JSON.stringify(trace, null, 2), "utf8");
+    // Flush before the rename: without fsync the rename can be durable while the
+    // contents are not, which is the same truncated file one power cut later.
+    await handle.sync().catch(() => undefined);
+  } finally {
+    await handle.close();
+  }
+  try {
+    await rename(temp, target);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 function safeName(id: string): string {
