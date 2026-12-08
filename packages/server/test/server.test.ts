@@ -290,3 +290,44 @@ describe("client faults are 4xx, not 500", () => {
     expect(second.status).toBe(404);
   });
 });
+
+describe("ingest accepts only ids it can serve back", () => {
+  it("answers 400 when the trace has no id, instead of 500", async () => {
+    const response = await json("/api/runs", post("/api/runs", { name: "no id", spans: [] }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_trace");
+    expect(String(response.body.message)).toContain("id");
+  });
+
+  it("answers 400 for a non-string id, instead of 500", async () => {
+    const response = await json("/api/runs", post("/api/runs", { id: 42, name: "numeric", spans: [] }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_trace");
+  });
+
+  it("refuses an id that would be rewritten on the way to disk", async () => {
+    // safeName("a/b") is "a_b", so storing this id and answering {"id":"a/b"}
+    // makes two different runs share one file, and the first one vanishes.
+    const response = await json("/api/runs", post("/api/runs", { id: "a/b", name: "slash", spans: [] }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_trace");
+    expect(String(response.body.message)).toContain("a/b");
+  });
+
+  it("keeps two runs with different ids apart", async () => {
+    const first = await json("/api/runs", post("/api/runs", { id: "keep-1", name: "first", spans: [] }));
+    const second = await json("/api/runs", post("/api/runs", { id: "keep-2", name: "second", spans: [] }));
+    expect([first.status, second.status]).toEqual([201, 201]);
+
+    const list = await json("/api/runs");
+    const names = list.body.runs.map((run: { name: string }) => run.name);
+    expect(names).toContain("first");
+    expect(names).toContain("second");
+  });
+
+  it("answers 400 for malformed percent-encoding in a run id", async () => {
+    const response = await json("/api/runs/%E0%A4%A");
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_id");
+  });
+});

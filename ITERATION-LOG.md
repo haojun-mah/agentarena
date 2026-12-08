@@ -255,3 +255,56 @@ through the URL parser.
   asset served with its own content type).
 - Tests added: `packages/server/test/static.test.ts` (5 cases over a real server
   with a fixture viewer directory).
+
+## Iteration 7 — ingest answered 201 for ids it could not serve back, and 500 for ones it merely disliked
+
+**Stage that promoted it:** run `run_mxeu0lx8_d24467798ac2` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxeu0lya_abc639764d52` (curate: merge) → evaluate
+case `ingest-id-contract` plus all six re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v7**.
+
+**Problem.** `POST /api/runs` (`packages/server/src/server.ts:174`) checked only
+that the body was an object with a `spans` array, then wrote
+`runs/<safeName(id)>.json`. `safeName` strips everything outside
+`[a-zA-Z0-9._-]`, so the stored id and the answered id could differ. Probed
+against a live server:
+
+    no id          -> 500 {"error":"internal","message":"Cannot read properties of undefined (reading 'replace')"}
+    numeric id     -> 500 {"error":"internal","message":"id.replace is not a function"}
+    id with slash  -> 201 {"id":"a/b"}
+
+and on the same data directory:
+
+    save a/b (name "slash one")      -> 201 {"id":"a/b"}
+    save a_b (name "underscore one") -> 201 {"id":"a_b"}
+    listed ids                       -> ["a_b:underscore one"]
+    GET a/b                          -> "underscore one"
+
+Two runs, one file, the first silently gone — the caller was told 201 both times.
+The read path had the mirror-image fault: `decodeURIComponent("%E0%A4%A")` threw
+`URI malformed` into the generic catch, answering `500 internal` for a URL the
+client mangled, which the viewer renders as "server offline".
+
+**Change.** `packages/server/src/server.ts` — `traceProblem(trace)` returns the
+reason a posted trace is unstorable, and the POST answers `400 invalid_trace`
+with that reason: `spans` must be an array, `id` must be a non-empty string that
+`safeName` leaves untouched (letters, digits, dot, dash, underscore, ≤160 chars).
+A `readId(raw)` helper decodes path segments and raises `400 invalid_id` instead
+of throwing; both run routes use it.
+
+Re-probed after the change: `no id -> 400 …trace.id must be a non-empty string`,
+`numeric -> 400`, `a/b -> 400 …not storable as given`, `%E0%A4%A -> 400
+invalid_id`.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 102 passed, 4 failed:
+  `answers 400 when the trace has no id, instead of 500`,
+  `answers 400 for a non-string id, instead of 500`,
+  `refuses an id that would be rewritten on the way to disk`,
+  `answers 400 for malformed percent-encoding in a run id`.
+- Candidate arm: exit 0 — 106 passed, 0 failed; typecheck exit 0.
+- One of the five new cases, `keeps two runs with different ids apart`, passes in
+  both arms by design: two *collision-free* ids always worked, and that must stay
+  true.
+- Tests added: `packages/server/test/server.test.ts` → `describe("ingest accepts
+  only ids it can serve back")`.

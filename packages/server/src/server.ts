@@ -171,8 +171,9 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
 
     if (path === "/api/runs" && req.method === "POST") {
       const trace = await readJson<Trace>(req);
-      if (!trace || typeof trace !== "object" || !Array.isArray(trace.spans)) {
-        sendJson(res, 400, { error: "invalid_trace" });
+      const problem = traceProblem(trace);
+      if (problem) {
+        sendJson(res, 400, { error: "invalid_trace", message: problem });
         return;
       }
       await saveTrace(runsDir, trace);
@@ -183,7 +184,7 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
 
     const runMatch = path.match(/^\/api\/runs\/([^/]+)$/);
     if (runMatch && req.method === "GET") {
-      const id = decodeURIComponent(runMatch[1]!);
+      const id = readId(runMatch[1]!);
       const trace = await loadRun(runsDir, id);
       if (!trace) {
         sendJson(res, 404, { error: "run_not_found", id });
@@ -193,7 +194,7 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
       return;
     }
     if (runMatch && req.method === "DELETE") {
-      const id = decodeURIComponent(runMatch[1]!);
+      const id = readId(runMatch[1]!);
       // Report what was actually removed. `force: true` makes rm succeed on a
       // missing file, which used to answer 200 {deleted} for a run that was
       // never there -- a viewer would drop a row it still had on disk.
@@ -218,7 +219,7 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
 
     const spanMatch = path.match(/^\/api\/runs\/([^/]+)\/spans$/);
     if (spanMatch && req.method === "POST") {
-      const id = decodeURIComponent(spanMatch[1]!);
+      const id = readId(spanMatch[1]!);
       const run = inFlight.get(id);
       if (!run) {
         sendJson(res, 404, { error: "live_run_not_found", id });
@@ -398,6 +399,42 @@ async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
 
 function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160);
+}
+
+/**
+ * Decode an id out of a path segment, as a client fault when it will not decode.
+ * `decodeURIComponent("%E0%A4%A")` throws `URI malformed`, which used to surface
+ * as a 500 -- so a URL the caller mangled read as "the server is broken", and
+ * the viewer turned that into "server offline".
+ */
+function readId(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new ClientError(400, "invalid_id", `run id is not valid percent-encoding: ${raw}`);
+  }
+}
+
+/**
+ * Why a posted trace cannot be stored, or null when it can.
+ *
+ * The id matters as much as the span list: it is the handle a caller uses to
+ * read the run back, so it may not be silently rewritten. `safeName` maps
+ * `a/b` and `a_b` onto the same file, which lost the first run with a 201 and
+ * no error anywhere.
+ */
+function traceProblem(trace: unknown): string | null {
+  if (!trace || typeof trace !== "object") return "body is not a trace object";
+  const candidate = trace as Trace;
+  if (!Array.isArray(candidate.spans)) return "trace.spans must be an array";
+  if (typeof candidate.id !== "string" || candidate.id.length === 0) {
+    return "trace.id must be a non-empty string";
+  }
+  if (safeName(candidate.id) !== candidate.id) {
+    return `trace.id "${candidate.id}" is not storable as given; use only letters, digits, dot, dash and underscore`;
+  }
+  if (candidate.id.length > 160) return "trace.id is longer than 160 characters";
+  return null;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
