@@ -86,3 +86,44 @@ parse can no longer escape the per-page `try`.
   fetches, one page span per attempt, the bad page is its own `error` span with
   `attributes.url`, those errors are counted on the run, the node is `ok`, and
   the answer is still produced) and `runs fetch nodes at all`.
+
+## Iteration 3 — a bad request body answered "the server is broken"
+
+**Stage that promoted it:** run `run_mxete5zg_db20ffee1ca2` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxete9k9_ea8e820d2434` → evaluate case
+`server-client-faults` plus both re-executed suite cases (all 0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v3**.
+
+**Problem.** Two places in `packages/server/src/server.ts` made a client's
+mistake look like a server fault.
+1. `readJson` returned `JSON.parse(...)` unguarded, so one bad character in a
+   POST body threw into the generic catch and answered
+   `500 {"error":"internal"}`. A 500 is what a viewer retries or reports; the
+   request will fail identically forever.
+2. The DELETE handler used `rm(..., { force: true })`, which succeeds on a
+   missing file, so deleting a run that was never saved answered `200
+   {"deleted":…}`. The viewer drops a row it still has, and no client can tell
+   success from a no-op.
+
+Probed on the unmodified server (`port: 4599`, temp data dir):
+`malformed json -> 500 {"error":"internal",…}`, `delete missing -> 200
+{"deleted":"does-not-exist"}`, `delete again -> 200 …`.
+
+**Change.** `packages/server/src/server.ts` — a `ClientError` carrying an HTTP
+status and a stable code; `readJson` raises `400 invalid_json` (keeping the
+parse detail) and `413 body_too_large`; the top-level catch maps `ClientError`
+ahead of the 500; DELETE goes through `deleteRun()`, which reports whether a
+file was actually removed, so an unknown run is `404 run_not_found` and a real
+one succeeds exactly once.
+
+**Evidence.**
+- Baseline arm (server.ts stashed, new tests present): `pnpm -r --no-bail run
+  test` exit 1 — 81 passed, 3 failed: `rejects a body that is not JSON with 400
+  invalid_json`, `answers 404 when deleting a run that does not exist`,
+  `answers 200 exactly once for a run that exists`. (A fourth new test,
+  `still saves a well-formed run after rejecting a broken one`, passes in both
+  arms by design: it guards that the 400 path does not wedge the handler.)
+- Candidate arm: `pnpm -r run test` exit 0 — 84 passed, 0 failed; typecheck
+  exit 0.
+- Tests added: `packages/server/test/server.test.ts` → the four
+  `client faults are 4xx, not 500` cases.

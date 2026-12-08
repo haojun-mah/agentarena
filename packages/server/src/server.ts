@@ -40,6 +40,24 @@ export interface AgentArenaServer {
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
+/**
+ * A request the client can fix: malformed JSON, a body over the cap, a run id
+ * that does not exist. These must never surface as 500 -- a 500 says "the
+ * server is broken" and is what a viewer retries or reports, when the truth is
+ * "that request was wrong" and retrying it will fail the same way forever.
+ */
+class ClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ClientError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export async function startServer(options: ServerOptions = {}): Promise<AgentArenaServer> {
   const port = options.port ?? 4477;
   const host = options.host ?? "127.0.0.1";
@@ -70,6 +88,10 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log(`error: ${message}`);
+      if (error instanceof ClientError) {
+        sendJson(res, error.status, { error: error.code, message });
+        return;
+      }
       sendJson(res, 500, { error: "internal", message });
     }
   });
@@ -162,8 +184,14 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
     }
     if (runMatch && req.method === "DELETE") {
       const id = decodeURIComponent(runMatch[1]!);
-      const { rm } = await import("node:fs/promises");
-      await rm(join(runsDir, `${safeName(id)}.json`), { force: true });
+      // Report what was actually removed. `force: true` makes rm succeed on a
+      // missing file, which used to answer 200 {deleted} for a run that was
+      // never there -- a viewer would drop a row it still had on disk.
+      const deleted = await deleteRun(runsDir, id);
+      if (!deleted) {
+        sendJson(res, 404, { error: "run_not_found", id });
+        return;
+      }
       sendJson(res, 200, { deleted: id });
       return;
     }
@@ -342,6 +370,17 @@ async function loadRun(runsDir: string, id: string): Promise<Trace | null> {
   }
 }
 
+/** Remove a saved run; false when there was nothing to remove. */
+async function deleteRun(runsDir: string, id: string): Promise<boolean> {
+  const { rm } = await import("node:fs/promises");
+  try {
+    await rm(join(runsDir, `${safeName(id)}.json`), { force: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
   await mkdir(runsDir, { recursive: true });
   await writeFile(join(runsDir, `${safeName(trace.id)}.json`), JSON.stringify(trace, null, 2), "utf8");
@@ -385,11 +424,19 @@ async function readJson<T>(req: IncomingMessage): Promise<T> {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new Error("body too large");
+    if (size > MAX_BODY_BYTES) {
+      throw new ClientError(413, "body_too_large", `request body over ${MAX_BODY_BYTES} bytes`);
+    }
     chunks.push(chunk as Buffer);
   }
   if (chunks.length === 0) return {} as T;
-  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as T;
+  const text = Buffer.concat(chunks).toString("utf8");
+  try {
+    return JSON.parse(text) as T;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ClientError(400, "invalid_json", `request body is not valid JSON: ${detail}`);
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

@@ -185,3 +185,52 @@ describe("static viewer", () => {
     expect(response.status).toBe(200);
   });
 });
+
+describe("client faults are 4xx, not 500", () => {
+  it("rejects a body that is not JSON with 400 invalid_json", async () => {
+    // Regression guard: JSON.parse used to throw straight out of readJson into
+    // the top-level catch, so a typo in a POST body answered
+    // 500 {"error":"internal"} -- "the server is broken" for a request the
+    // client can fix, and the thing a viewer retries forever.
+    const response = await fetch(`${server.url}/api/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
+    });
+    const body = (await response.json()) as { error: string; message?: string };
+    expect(response.status).toBe(400);
+    expect(body.error).toBe("invalid_json");
+    // The detail is kept: it names the parse position, which is what a client
+    // author needs to fix the payload.
+    expect(body.message).toContain("not valid JSON");
+  });
+
+  it("still saves a well-formed run after rejecting a broken one", async () => {
+    // The 400 path must not wedge the handler or leave state behind.
+    await fetch(`${server.url}/api/runs`, { method: "POST", body: "{" });
+    const saved = await json("/api/runs", post("/api/runs", { id: "ok", name: "ok", spans: [span({ id: "a" })] }));
+    expect(saved.status).toBe(201);
+    expect(saved.body.id).toBe("ok");
+  });
+
+  it("answers 404 when deleting a run that does not exist", async () => {
+    // Regression guard: rm(..., {force: true}) swallows a missing file, so a
+    // DELETE for a run that was never saved answered 200 {deleted} -- a viewer
+    // would drop a row it still had, and a client could not tell the two apart.
+    const first = await json("/api/runs/never-saved", { method: "DELETE" });
+    expect(first.status).toBe(404);
+    expect(first.body.error).toBe("run_not_found");
+    // Deleting twice must not start succeeding on the second call either.
+    const second = await json("/api/runs/never-saved", { method: "DELETE" });
+    expect(second.status).toBe(404);
+  });
+
+  it("answers 200 exactly once for a run that exists", async () => {
+    await json("/api/runs", post("/api/runs", { id: "twice", name: "twice", spans: [span({ id: "a" })] }));
+    const first = await json("/api/runs/twice", { method: "DELETE" });
+    expect(first.status).toBe(200);
+    expect(first.body.deleted).toBe("twice");
+    const second = await json("/api/runs/twice", { method: "DELETE" });
+    expect(second.status).toBe(404);
+  });
+});
