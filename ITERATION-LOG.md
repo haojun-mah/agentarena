@@ -493,15 +493,15 @@ arm, all red in the baseline arm because the baseline arm runs the new tests).
 | # | Defect | Where | Tests before → after |
 | --- | --- | --- | --- |
 | 1 | `subtreeOf` O(n·subtree), recursive, sibling order from Map | `packages/schema/src/tree.ts` | 76 → 79 |
-| 2 | malformed search URL threw outside the per-page `try` | `packages/arena/src/runner.ts` | 79 → 81 |
+| 2 | malformed search URL threw outside the per-page `try` | `packages/arena/src/runner.ts` | 80 → 81 |
 | 3 | bad request body answered 500; delete answered 200 for nothing | `packages/server/src/server.ts` | 82 → 85 |
-| 4 | `?cwd=` filter returned another project's session | `packages/pi-trace/src/discover.ts` | 85 → 93 |
-| 5 | unknown span kind/status accepted silently | `packages/schema/src/tree.ts` | 93 → 96 |
-| 6 | missing built asset answered with the SPA shell (wrong MIME, 200) | `packages/server/src/server.ts` | 96 → 101 |
-| 7 | ingest 201 for ids it could not serve back, 500 for ones it disliked | `packages/server/src/server.ts` | 101 → 106 |
-| 8 | live span ingest accepted anything, viewer then showed nothing | `packages/server/src/server.ts` | 106 → 110 |
-| 9 | sidebar labelled projects with a path that does not exist | `packages/pi-trace`, `apps/viewer` | 110 → 116 |
-| 10 | truncated run reported as a non-existent run; non-atomic write | `packages/server/src/server.ts` | 116 → 123 |
+| 4 | `?cwd=` filter returned another project's session | `packages/pi-trace/src/discover.ts` | 90 → 93 |
+| 5 | unknown span kind/status accepted silently | `packages/schema/src/tree.ts` | 94 → 96 |
+| 6 | missing built asset answered with the SPA shell (wrong MIME, 200) | `packages/server/src/server.ts` | 98 → 101 |
+| 7 | ingest 201 for ids it could not serve back, 500 for ones it disliked | `packages/server/src/server.ts` | 102 → 106 |
+| 8 | live span ingest accepted anything, viewer then showed nothing | `packages/server/src/server.ts` | 107 → 110 |
+| 9 | sidebar labelled projects with a path that does not exist | `packages/pi-trace`, `apps/viewer` | 112 → 116 |
+| 10 | truncated run reported as a non-existent run; non-atomic write | `packages/server/src/server.ts` | 121 → 123 |
 
 Final state: `pnpm -r run test` 123 passed / 0 failed across four packages,
 `pnpm -r run build` and `pnpm -r run typecheck` clean.
@@ -513,7 +513,10 @@ own tests and its own entry. And in iteration 10 a test exposed a real gap in my
 own fix (the unreadable-run message named the parse error but not the file) —
 the source was changed, not the test.
 
-Before/after counts above are the totals the two arms reported (`76` is the
-pre-existing suite size, statement printed in each iteration section); the
-per-iteration sections carry the exit codes and the sha256 of the output each
-verdict was derived from.
+Every figure in the before/after column is the passed-test total that
+iteration's own two arms reported — baseline arm (source stashed, that
+iteration's new tests present and failing) → candidate arm — so each row can be
+checked against `.self-improve/work/iter<N>/{baseline,current}/tests.txt` without
+reading any other row. Failing counts are in the per-iteration sections, with the
+exit codes and the sha256 of the output each verdict came from. Iteration 1's
+before-figure, 76, is therefore also the pre-existing suite size.
