@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { Span, Trace } from "@agentarena/schema";
-import { refreshTrace, validateSpans } from "@agentarena/schema";
+import { refreshTrace, SPAN_KINDS, SPAN_STATUSES, validateSpans } from "@agentarena/schema";
 import { listSessionFiles, loadSessionTrace, newestSessionFile } from "@agentarena/pi-trace";
 
 /**
@@ -227,6 +227,17 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
       }
       const payload = await readJson<Span | Span[]>(req);
       const spans = Array.isArray(payload) ? payload : [payload];
+      // Validate the whole batch before storing any of it: a caller that gets
+      // "400 invalid_span at index 1" can fix its recorder, but a caller whose
+      // batch half-landed has to guess. This is also the boundary a third-party
+      // harness posts to, and a span with no id does not merely look odd -- it
+      // collides on the undefined key in buildForest, so the viewer shows the
+      // run as empty while the server had every span.
+      const problem = spanProblem(spans);
+      if (problem) {
+        sendJson(res, 400, { error: "invalid_span", message: problem });
+        return;
+      }
       for (const span of spans) run.addSpan({ ...span, traceId: run.trace.id });
       broadcast(clients, { type: "spans", runId: id, spans });
       sendJson(res, 202, { accepted: spans.length });
@@ -413,6 +424,37 @@ function readId(raw: string): string {
   } catch {
     throw new ClientError(400, "invalid_id", `run id is not valid percent-encoding: ${raw}`);
   }
+}
+
+const KIND_NAMES: ReadonlySet<string> = new Set(SPAN_KINDS);
+const STATUS_NAMES: ReadonlySet<string> = new Set(SPAN_STATUSES);
+
+/**
+ * Why a posted span batch cannot be stored, or null when it can.
+ *
+ * Field types are checked, not just presence: `{...null}` and `{...{}}` both
+ * spread to something the span index will happily hold, and only `buildForest`
+ * notices, far away from the caller that could have fixed it.
+ */
+function spanProblem(spans: readonly unknown[]): string | null {
+  for (const [index, item] of spans.entries()) {
+    if (!item || typeof item !== "object") return `span at index ${index} is not an object`;
+    const candidate = item as Partial<Span>;
+    if (typeof candidate.id !== "string" || candidate.id.length === 0) {
+      return `span at index ${index} has no string id`;
+    }
+    if (typeof candidate.name !== "string") return `span at index ${index} (${candidate.id}) has no string name`;
+    if (typeof candidate.start !== "number" || !Number.isFinite(candidate.start)) {
+      return `span at index ${index} (${candidate.id}) has no finite start`;
+    }
+    if (!KIND_NAMES.has(candidate.kind as string)) {
+      return `span at index ${index} (${candidate.id}) has unknown kind "${String(candidate.kind)}"`;
+    }
+    if (!STATUS_NAMES.has(candidate.status as string)) {
+      return `span at index ${index} (${candidate.id}) has unknown status "${String(candidate.status)}"`;
+    }
+  }
+  return null;
 }
 
 /**

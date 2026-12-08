@@ -331,3 +331,72 @@ describe("ingest accepts only ids it can serve back", () => {
     expect(response.body.error).toBe("invalid_id");
   });
 });
+
+describe("live span ingest rejects what is not a span", () => {
+  it("answers 400 for a batch containing a span with no id", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "bad batch" }));
+    const runId = started.body.runId as string;
+
+    const response = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [
+        span({ id: "fine" }),
+        { traceId: "t", kind: "tool", name: "no id", start: 1, end: 2, status: "ok" },
+      ]),
+    );
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_span");
+    // The message has to locate the offending item: a batch is all-or-nothing,
+    // so "index 1" is the difference between a fixable report and a shrug.
+    expect(String(response.body.message)).toContain("index 1");
+    expect(String(response.body.message)).toContain("id");
+  });
+
+  it("stores nothing when any span in the batch is rejected", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "atomic" }));
+    const runId = started.body.runId as string;
+
+    await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "good-one" }), null]),
+    );
+
+    // A live run only reaches disk at finish, so closing it is how the stored
+    // state becomes observable at all.
+    await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    const state = await json(`/api/runs/${runId}`);
+    expect(state.status).toBe(200);
+    expect(state.body.trace.spans).toHaveLength(0);
+  });
+
+  it("answers 400 for a kind or status outside the declared unions", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "unions" }));
+    const runId = started.body.runId as string;
+
+    const badKind = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "k", kind: "telepathy" as never })]),
+    );
+    expect(badKind.status).toBe(400);
+    expect(String(badKind.body.message)).toContain("kind");
+
+    const badStatus = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "s", status: "exploded" as never })]),
+    );
+    expect(badStatus.status).toBe(400);
+    expect(String(badStatus.body.message)).toContain("status");
+  });
+
+  it("still accepts a well-formed batch", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "good" }));
+    const runId = started.body.runId as string;
+
+    const accepted = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "a" }), span({ id: "b", parentId: "a" })]),
+    );
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.accepted).toBe(2);
+  });
+});

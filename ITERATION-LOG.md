@@ -308,3 +308,58 @@ invalid_id`.
   true.
 - Tests added: `packages/server/test/server.test.ts` → `describe("ingest accepts
   only ids it can serve back")`.
+
+## Iteration 8 — live span ingest accepted anything, and the viewer then showed nothing
+
+**Stage that promoted it:** run `run_mxeu3rxo_7fc7dc59d065` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxeu3ryk_9fa7c87384ae` (curate: merge) → evaluate
+case `live-span-shape` plus all seven re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v8**.
+
+**Problem.** `POST /api/runs/<id>/spans` (`packages/server/src/server.ts:221`)
+spread every posted item into the run's span index and answered
+`202 {"accepted":n}` without checking that an item was a span. Probed on a live
+run:
+
+    span with no kind -> 202 {"accepted":1}
+    span null         -> 202 {"accepted":1}
+    span "hello"      -> 202 {"accepted":1}
+    stored spans      -> [["s1",null],[null,null]]
+
+On the read side those spans do not just look wrong, they erase the tree:
+`buildForest` keys by `span.id`, every id-less span collides on the `undefined`
+key and becomes its own parent, so the forest and the timeline both come back
+empty while the totals still count two spans:
+
+    buildForest ok: []
+    timeline ok: []
+    totals: {"spanCount":2, ..., "durationMs":0, "busyMs":0}
+
+The server said 202 accepted; the viewer said "No spans". The arena's own span
+recorder always fills these fields, but this route is what a third-party harness
+posts to — and the server is the last place that can say "that is not a span"
+while the caller is still listening.
+
+**Change.** `packages/server/src/server.ts` — `spanProblem(spans)` checks the
+whole batch before anything is stored and the route answers
+`400 invalid_span` naming the index and the field: each item must be an object
+with a non-empty string `id`, a string `name`, a finite `start`, and a
+`kind` / `status` from the exported `SPAN_KINDS` / `SPAN_STATUSES`. Atomic, so a
+caller never has to guess which half of a batch landed.
+
+Re-probed: `no kind -> 400 span at index 0 (s1) has unknown kind "undefined"`,
+`null -> 400 span at index 0 is not an object`, `stored spans -> []`.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 107 passed, 3 failed:
+  `answers 400 for a batch containing a span with no id`, `stores nothing when
+  any span in the batch is rejected`, `answers 400 for a kind or status outside
+  the declared unions`.
+- Candidate arm: exit 0 — 110 passed, 0 failed; typecheck exit 0.
+- `still accepts a well-formed batch` passes in both arms by design: the happy
+  path had to keep working.
+- Tests added: `packages/server/test/server.test.ts` → `describe("live span
+  ingest rejects what is not a span")`. One test bug of mine was caught here and
+  fixed before recording evidence: the atomicity check first read
+  `GET /api/runs/<liveId>`, which 404s because a live run only reaches disk at
+  `finish`; it now finishes the run, then reads it back.
