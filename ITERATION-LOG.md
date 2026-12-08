@@ -51,3 +51,38 @@ explicit stack plus a `seen` set.
   `survives a cyclic parent chain instead of recursing forever`,
   `stays linear on a wide, deep trace`).
 
+
+## Iteration 2 — one malformed search url killed the whole fetch node
+
+**Stage that promoted it:** run `run_mxet5xku_a9f7534e3276` (verdict pass, 3/3,
+score 0.88) → lesson `lesson_mxet5ziy_908317fd53c0` → evaluate cases
+`fetch-bad-url` **and** the re-executed iteration-1 suite case
+`suite:lesson_mxesyr5p_31701d0c8695:subtree-linearity` (both 0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v2**.
+
+**Problem.** `packages/arena/src/runner.ts:203` built each page span's name with
+`new URL(result.url).host` on the line *before* the `try` meant to contain that
+page's failure. A search driver returns whatever the index held, so one url with
+no scheme threw out of the loop: every remaining page was skipped, the fetch node
+was recorded as `error`, and the downstream llm node was handed pages that were
+never fetched. Reproduced on the unmodified runner with a probe on the default
+spec (analyse swapped for fetch, one `"not a url"` result): `ERRORS:["Invalid
+URL"]`, zero page spans, node span `error`.
+
+**Change.** `packages/arena/src/runner.ts` — added `urlHost(url)` which falls back
+to the raw string when `new URL` throws, and used it for the span name so the
+parse can no longer escape the per-page `try`.
+
+**Evidence.**
+- Baseline arm (runner.ts stashed, new tests present): `pnpm -r --no-bail run
+  test` exit 1 — 80 passed, 1 failed: `survives a result whose url does not
+  parse` (`expected [] to include 'not a url'` — the fetch driver was never
+  reached). Note the second new test (`runs fetch nodes at all`) passes in both
+  arms by design: it guards the opposite direction, that fetch does something.
+- Candidate arm: `pnpm -r run test` exit 0 — 81 passed, 0 failed; typecheck
+  exit 0.
+- Tests added: `packages/arena/test/runner.test.ts` → `survives a result whose
+  url does not parse` (asserts the bad url is attempted, its neighbour still
+  fetches, one page span per attempt, the bad page is its own `error` span with
+  `attributes.url`, those errors are counted on the run, the node is `ok`, and
+  the answer is still produced) and `runs fetch nodes at all`.
