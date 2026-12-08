@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { Span, Trace } from "@agentarena/schema";
 import { refreshTrace, validateSpans } from "@agentarena/schema";
 import { listSessionFiles, loadSessionTrace, newestSessionFile } from "@agentarena/pi-trace";
@@ -81,7 +81,7 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
         return;
       }
       if (options.viewerDir) {
-        const served = await serveStatic(res, options.viewerDir, path);
+        const served = await serveStatic(res, options.viewerDir, path, req.headers.accept ?? "");
         if (served) return;
       }
       sendJson(res, 404, { error: "not_found", path });
@@ -400,26 +400,51 @@ function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160);
 }
 
-async function serveStatic(res: ServerResponse, root: string, path: string): Promise<boolean> {
-  const relative = path === "/" ? "/index.html" : path;
-  const full = join(root, relative.replace(/^\/+/, ""));
-  if (!full.startsWith(resolve(root))) return false;
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+};
 
-  const contentTypes: Record<string, string> = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".json": "application/json",
-    ".png": "image/png",
-    ".woff2": "font/woff2",
-  };
+/**
+ * Serve a file from the built viewer, with a single-page-app fallback.
+ *
+ * The fallback is for navigations only. A single-page app has exactly one HTML
+ * entry point, so any other path is a file the build produced -- and answering
+ * a missing one with the shell is how a stale bundle reference becomes
+ * "Failed to load module script: Expected a JavaScript module script but the
+ * server responded with a MIME type of text/html", a blank page that names the
+ * wrong cause and logs a 200.
+ */
+export async function serveStatic(
+  res: ServerResponse,
+  root: string,
+  path: string,
+  accept = "",
+): Promise<boolean> {
+  const rootDir = resolve(root);
+  const relative = path === "/" ? "index.html" : path.replace(/^\/+/, "");
+  const full = resolve(rootDir, relative);
+  // Containment is a path relationship, not a string prefix: a sibling directory
+  // that merely shares the root's characters (`/srv/viewer-secret` next to
+  // `/srv/viewer`) must not pass.
+  if (full !== rootDir && !full.startsWith(rootDir + sep)) return false;
 
-  for (const candidate of [full, join(root, "index.html")]) {
+  // Vite writes every chunk under `assets/`, so a miss there is always a stale
+  // or wrong reference rather than a client-side route.
+  const isAsset = full.startsWith(join(rootDir, "assets"));
+  const wantsHtml = accept.includes("text/html") || relative.endsWith(".html");
+  const candidates = !isAsset && wantsHtml ? [full, join(rootDir, "index.html")] : [full];
+
+  for (const candidate of candidates) {
     try {
       const data = await readFile(candidate);
       const ext = candidate.slice(candidate.lastIndexOf("."));
-      res.writeHead(200, { "content-type": contentTypes[ext] ?? "application/octet-stream" });
+      res.writeHead(200, { "content-type": CONTENT_TYPES[ext] ?? "application/octet-stream" });
       res.end(data);
       return true;
     } catch {

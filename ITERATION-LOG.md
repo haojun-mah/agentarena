@@ -205,3 +205,53 @@ still worth reading.
   legitimate spans.
 - Tests added: `packages/schema/test/tree.test.ts` → `describe("validateSpans
   kind and status")`.
+
+## Iteration 6 — a missing built asset was answered with the app shell
+
+**Stage that promoted it:** run `run_mxetujul_a9082f0664d0` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxetujvl_bc93fb6939c3` (curate: merge) → evaluate
+case `static-spa-fallback` plus all five re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v6**.
+
+**Problem.** `packages/server/src/server.ts:403` `serveStatic` fell back to
+`index.html` for every path, whatever the content type. Probed against a fixture
+build:
+
+    /                     200 text/html        "<html>app shell</html>"
+    /runs/some-deep-route 200 text/html        "<html>app shell</html>"   right
+    /assets/index-abc.js  200 text/javascript  "export const x = 1;"      right
+    /assets/index-STALE.js 200 text/html       "<html>app shell</html>"   wrong
+    /favicon.ico          200 text/html        "<html>app shell</html>"   wrong
+
+Vite hashes chunk names on every build, so a browser holding a stale reference
+asks for `/assets/index-<old>.js` and receives HTML. The reported failure is
+"Expected a JavaScript module script but the server responded with a MIME type of
+text/html" — a blank page naming the wrong cause, and a 200 in every log, so
+neither the user nor a monitor sees a missing file.
+
+The same function's containment check was a string prefix
+(`!full.startsWith(resolve(root))`): for root `/tmp/p/viewer`, the relative path
+`../viewer-secret/secret.txt` resolves to `/tmp/p/viewer-secret/secret.txt`,
+which passes. WHATWG URL strips a literal `..` before this code runs, so it was
+not reachable over HTTP — the check simply did not mean what it said.
+
+**Change.** `packages/server/src/server.ts` — the fallback now applies only to
+navigations (`accept` contains `text/html`, or the path ends `.html`) and never
+under `assets/`; everything else that does not exist is a 404. Containment is a
+`resolve` + `sep`-bounded path relationship. `CONTENT_TYPES` hoisted to module
+scope, and `serveStatic` is exported so the guard is testable without going
+through the URL parser.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 98 passed, 3 failed:
+  `answers 404 for a missing asset instead of the app shell` and `answers 404 for
+  a missing file at the root` (`expected 200 to be 404`), and `does not serve a
+  file from a sibling of the viewer root` (`TypeError: serveStatic is not a
+  function` — it fails because the function is new to the exports, *not* because
+  the old guard admitted the file; recorded as such rather than dressed up).
+- Candidate arm: exit 0 — 101 passed, 0 failed; typecheck exit 0.
+- Two of the five new tests pass in both arms by design: they pin the behaviour
+  that must not change (the shell at `/` and on a client-side route, and a real
+  asset served with its own content type).
+- Tests added: `packages/server/test/static.test.ts` (5 cases over a real server
+  with a fixture viewer directory).
