@@ -468,3 +468,37 @@ Re-probed on the patched tree:
 
 ---
 
+## Summary
+
+Ten iterations, ten promotions, one branch. Brain accumulated v1 → v10 with every
+lesson accepted, and each iteration re-executed the whole earlier suite as
+regression cases rather than assuming it still held (iterations 2–10 each carry
+between 1 and 9 `suite:` cases in their evaluation, all pass in the candidate
+arm, all red in the baseline arm because the baseline arm runs the new tests).
+
+| # | Defect | Where | Tests before → after |
+| --- | --- | --- | --- |
+| 1 | `subtreeOf` O(n·subtree), recursive, sibling order from Map | `packages/schema/src/tree.ts` | 76 → 81 |
+| 2 | malformed search URL threw outside the per-page `try` | `packages/arena/src/runner.ts` | 81 → 83 |
+| 3 | bad request body answered 500; delete answered 200 for nothing | `packages/server/src/server.ts` | 83 → 88 |
+| 4 | `?cwd=` filter returned another project's session | `packages/pi-trace/src/discover.ts` | 88 → 93 |
+| 5 | unknown span kind/status accepted silently | `packages/schema/src/tree.ts` | 93 → 98 |
+| 6 | missing built asset answered with the SPA shell (wrong MIME, 200) | `packages/server/src/server.ts` | 98 → 105 |
+| 7 | ingest 201 for ids it could not serve back, 500 for ones it disliked | `packages/server/src/server.ts` | 105 → 110 |
+| 8 | live span ingest accepted anything, viewer then showed nothing | `packages/server/src/server.ts` | 110 → 114 |
+| 9 | sidebar labelled projects with a path that does not exist | `packages/pi-trace`, `apps/viewer` | 114 → 119 |
+| 10 | truncated run reported as a non-existent run; non-atomic write | `packages/server/src/server.ts` | 119 → 123 |
+
+Final state: `pnpm -r run test` 123 passed / 0 failed across four packages,
+`pnpm -r run build` and `pnpm -r run typecheck` clean.
+
+Two notes on honesty of the record. Iteration 10's source change was first
+committed under iteration 9's message with no tests and no log entry; it was
+reset before pushing and rebuilt as a proper iteration with executed arms, its
+own tests and its own entry. And in iteration 10 a test exposed a real gap in my
+own fix (the unreadable-run message named the parse error but not the file) —
+the source was changed, not the test.
+
+`iter 1`'s before/after counts above are the suite counts as reported by the two
+arms; the per-iteration sections carry the exit codes and the sha256 of the
+output each verdict was derived from.
