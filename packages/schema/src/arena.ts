@@ -121,6 +121,22 @@ export function validateSpec(spec: ArenaSpec): SpecIssue[] {
     }
   }
 
+  // A backward edge is how a graph repeats part of itself, but only when it is
+  // marked `feedback`: that is the edge the runner knows to re-run. Drawn as a
+  // plain `next` edge it is a cycle, and it used to pass silently — reachability
+  // still found every node, so nothing warned, while the ordering simply never
+  // emitted the nodes on the cycle and the run quietly did less than the graph
+  // said it would.
+  for (const cycle of nextEdgeCycles(spec)) {
+    issues.push({
+      severity: "error",
+      message:
+        `Cycle among next edges: ${cycle.join(" → ")}. ` +
+        "Mark one edge in this cycle as a feedback edge to repeat it as a loop, or remove the edge.",
+      nodeId: cycle[0],
+    });
+  }
+
   // Every node must be reachable from the input, or the composed spec silently
   // ignores part of what the user drew.
   const start = inputs[0];
@@ -169,7 +185,14 @@ function readyRank(node: SpecNode | undefined): number {
   return 1;
 }
 
-/** Nodes in execution order (topological over `next` edges, input first, output last). */
+/** Nodes in execution order (topological over `next` edges, input first, output last).
+ *
+ * Throws on a cycle among `next` edges instead of returning a short list. Kahn's
+ * algorithm has nothing to emit for a node on a cycle, so the old version handed
+ * back a partial order and the callers ran a partial graph; `validateSpec`
+ * reports the same condition, and this throw is the backstop for a caller that
+ * orders a graph it never validated.
+ */
 export function executionOrder(spec: ArenaSpec): SpecNode[] {
   const byId = new Map(spec.nodes.map((n) => [n.id, n]));
   const indegree = new Map<string, number>(spec.nodes.map((n) => [n.id, 0]));
@@ -192,7 +215,70 @@ export function executionOrder(spec: ArenaSpec): SpecNode[] {
       if (remaining === 0) ready.push(next);
     }
   }
+  if (ordered.length < spec.nodes.length) {
+    const [cycle] = nextEdgeCycles(spec);
+    const shown = cycle ? cycle.join(" → ") : "unknown";
+    throw new Error(
+      `Graph has a cycle among next edges (${shown}); mark one edge in it as a feedback edge to repeat it as a loop, or remove the edge.`,
+    );
+  }
   return ordered;
+}
+
+/**
+ * Cycles formed by `next` edges, one entry per back edge, as node ids ending on
+ * the node they return to (`a → b → a`). `feedback` edges are skipped: they are
+ * the supported way to close a loop.
+ *
+ * Iterative DFS. A spec is small, but the same walk runs on every validation and
+ * the depth lesson from the trace tree applies to any parent-chain traversal;
+ * the explicit stack costs nothing.
+ */
+export function nextEdgeCycles(spec: ArenaSpec): string[][] {
+  const forward = new Map<string, string[]>();
+  for (const edge of spec.edges) {
+    if (edge.kind === "feedback") continue;
+    forward.set(edge.source, [...(forward.get(edge.source) ?? []), edge.target]);
+  }
+  const state = new Map<string, 0 | 1 | 2>(); // 0 unvisited, 1 on the walk, 2 done
+  const path: string[] = [];
+  const onPath = new Map<string, number>();
+  const cycles: string[][] = [];
+
+  for (const start of spec.nodes) {
+    if ((state.get(start.id) ?? 0) === 2) continue;
+    // A frame per node: which node, and the index of the next edge to follow.
+    const frames: Array<{ id: string; next: number }> = [{ id: start.id, next: 0 }];
+    state.set(start.id, 1);
+    onPath.set(start.id, path.length);
+    path.push(start.id);
+
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1]!;
+      const edges = forward.get(frame.id) ?? [];
+      if (frame.next >= edges.length) {
+        state.set(frame.id, 2);
+        onPath.delete(frame.id);
+        path.pop();
+        frames.pop();
+        continue;
+      }
+      const target = edges[frame.next]!;
+      frame.next += 1;
+      const seen = state.get(target) ?? 0;
+      if (seen === 1) {
+        const at = onPath.get(target);
+        if (at !== undefined) cycles.push([...path.slice(at), target]);
+        continue;
+      }
+      if (seen === 2) continue;
+      state.set(target, 1);
+      onPath.set(target, path.length);
+      path.push(target);
+      frames.push({ id: target, next: 0 });
+    }
+  }
+  return cycles;
 }
 
 /** A starter spec: the smallest research loop that is actually useful. */

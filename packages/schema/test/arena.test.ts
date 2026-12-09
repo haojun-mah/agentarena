@@ -111,3 +111,94 @@ describe("executionOrder", () => {
     expect(new Set(order).size).toBe(order.length);
   });
 });
+
+describe("next-edge cycles", () => {
+  // A backward edge is how you repeat part of a graph, and the composer invites
+  // it — but only when the edge is marked `feedback`. Drawn as a plain `next`
+  // edge it is a cycle, and both the validator and the ordering used to accept
+  // it silently: reachability still found every node, and Kahn's algorithm
+  // simply never emitted the ones on the cycle, so the run did less than the
+  // graph said and reported no error.
+  const cyclic = (): ArenaSpec =>
+    spec(
+      [
+        node("in", "input"),
+        node("a", "analyse", { prompt: "x" }),
+        node("b", "analyse", { prompt: "x" }),
+        node("out", "output", { prompt: "x" }),
+      ],
+      [
+        { id: "e1", source: "in", target: "a" },
+        { id: "e2", source: "a", target: "b" },
+        { id: "e3", source: "b", target: "a" },
+        { id: "e4", source: "in", target: "out" },
+      ],
+    );
+
+  it("reports a cycle among next edges as an error", () => {
+    const issues = validateSpec(cyclic());
+    const cycle = issues.find((i) => i.message.includes("cycle"));
+    expect(cycle).toBeDefined();
+    expect(cycle?.severity).toBe("error");
+  });
+
+  it("names the nodes on the cycle, in order, and says how to fix it", () => {
+    const issue = validateSpec(cyclic()).find((i) => i.message.includes("cycle"));
+    // The report has to be actionable: a user who drew a->b->a needs to see
+    // which edge is the one to mark, not just the word "cycle".
+    expect(issue?.message).toContain("a → b → a");
+    expect(issue?.message).toContain("feedback");
+    expect(issue?.nodeId).toBe("a");
+  });
+
+  it("does not report a cycle for the same graph with a feedback edge", () => {
+    const ok = spec(
+      [
+        node("in", "input"),
+        node("a", "analyse", { prompt: "x" }),
+        node("out", "output", { prompt: "x" }),
+      ],
+      [
+        { id: "e1", source: "in", target: "a" },
+        { id: "e2", source: "a", target: "in", kind: "feedback" },
+        { id: "e3", source: "in", target: "out" },
+      ],
+    );
+    expect(validateSpec(ok)).toEqual([]);
+    expect(executionOrder(ok).map((n) => n.id)).toEqual(["in", "a", "out"]);
+  });
+
+  it("reports a self-edge as a cycle of one node", () => {
+    const selfLoop = spec(
+      [node("in", "input"), node("a", "analyse", { prompt: "x" }), node("out", "output", { prompt: "x" })],
+      [
+        { id: "e1", source: "in", target: "a" },
+        { id: "e2", source: "a", target: "a" },
+        { id: "e3", source: "a", target: "out" },
+      ],
+    );
+    const issue = validateSpec(selfLoop).find((i) => i.message.includes("cycle"));
+    expect(issue?.message).toContain("a → a");
+    expect(issue?.severity).toBe("error");
+  });
+
+  it("reports every cycle separately, not just the first", () => {
+    const two = spec(
+      [
+        node("in", "input"),
+        node("a", "analyse", { prompt: "x" }),
+        node("b", "analyse", { prompt: "x" }),
+        node("out", "output", { prompt: "x" }),
+      ],
+      [
+        { id: "e1", source: "in", target: "a" },
+        { id: "e2", source: "a", target: "b" },
+        { id: "e3", source: "b", target: "a" },
+        { id: "e4", source: "b", target: "out" },
+        { id: "e5", source: "out", target: "b" },
+      ],
+    );
+    const cycles = validateSpec(two).filter((i) => i.message.includes("cycle"));
+    expect(cycles).toHaveLength(2);
+  });
+});

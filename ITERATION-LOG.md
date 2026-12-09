@@ -549,6 +549,67 @@ found and still names the spans on it.
   real cycle still reported with span names — all on a 20,000-deep chain, none
   timing-dependent.
 
+## Iteration 12 — a graph with a cyclic `next` edge ran a quiet subset of its own nodes
+
+**Stage that promoted it:** run `run_mxflqcvj_514754dfbb06` (pass, 3/3, 1.00) →
+lesson `lesson_mxflqg6d_758715a6a8e5` (curate: merge) → evaluate on case
+`graph-next-edge-cycle` plus all eleven re-executed suite cases (0.67 → 1.00, no
+critical regression) → `promote --approve` → **brain v12**. Ablation valid on the
+same case set (stub 0.00 vs baseline 0.67).
+
+**Problem.** `packages/schema/src/arena.ts` holds both halves of the graph
+contract: `validateSpec` is what the composer calls while a user draws, and
+`executionOrder` is what the runner calls to decide what to run. Backward edges
+are the supported way to repeat part of a graph — but only when the edge's
+`kind` is `"feedback"`. `validateSpec` checked that nodes were *reachable* and
+never that they were *acyclic*, and `executionOrder` is Kahn's algorithm, which
+has nothing to emit for a node on a cycle: it drains the acyclic part and stops.
+
+Probed on the unmodified tree, on the four-node graph `in→a`, `a→b`, `b→a`,
+`in→out`:
+
+    validateSpec(graph)   -> []             (no error at all)
+    executionOrder(graph) -> ['in','out']   (of four nodes)
+
+and end to end through `runSpec` with fake drivers:
+
+    result.nodesRun = 2, result.errors = [], result.answer = "MODEL RAN"
+    spans emitted: agent, message:in, llm:out   — a and b never ran
+
+So a graph that says it analyses search results hands back an answer that was
+never analysed, and *every* signal the run produces — span statuses, the error
+count, the trace itself — says the run was clean. This is one edit away in an
+editor: `defaultResearchSpec` closes its loop with a `feedback` edge, so dropping
+that edge's kind (or redrawing the connection forwards) produces exactly this
+spec.
+
+**Change.** `validateSpec` now reports every cycle among `next` edges as an
+error naming the path and the fix — `Cycle among next edges: a → b → a. Mark one
+edge in this cycle as a feedback edge to repeat it as a loop, or remove the
+edge.` — with `nodeId` set to the first node on the cycle. A new exported
+`nextEdgeCycles(spec)` does the walk (iterative DFS with an explicit frame stack,
+path-index map, `feedback` edges skipped), reports a self-edge as a cycle of one
+node and reports two separate cycles as two issues. `executionOrder` now throws
+instead of returning a partial order, so a caller that skipped validation still
+cannot run a subset of its own graph. The runner refuses before emitting
+anything, so a failed run leaves no half-trace behind.
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): `pnpm -r --no-bail run test`
+  exit 1 — 123 passed, 5 failed, all five declared new. Build 0, typecheck 0,
+  gate 0.
+- Candidate arm: exit 0 — 135 passed, 0 failed (schema 42, arena 22, pi-trace 33,
+  server 38). Build 0, typecheck 0, gate 0.
+- Measured scores from the arms' own witnesses: baseline 0.667 (2/3), candidate
+  1.000 (3/3) — computed by `loopctl.py`, never written by hand.
+- The re-executed suite grew to eleven historical cases (all ten round-1 lessons
+  plus iteration 11's), every one still 0.67 → 1.00 against its own baseline arm.
+- Five graph tests in `describe("next-edge cycles")` in
+  `packages/schema/test/arena.test.ts` and two runner tests in
+  `describe("a graph whose nodes form a next-edge cycle")` in
+  `packages/arena/test/runner.test.ts` — the first two files of the round to be
+  targeted together, because the defect spans validation *and* execution.
+
 ## Summary
 
 Ten iterations, ten promotions, one branch. Brain accumulated v1 → v10 with every

@@ -359,3 +359,50 @@ describe("fetch node robustness", () => {
     expect(pages[0]?.attributes?.chars).toBe(4);
   });
 });
+
+describe("a graph whose nodes form a next-edge cycle", () => {
+  // Before: `executionOrder` returned a *partial* order (Kahn's algorithm emits
+  // nothing for a node on a cycle), so the runner ran the nodes it could, never
+  // looked at the two on the cycle, and returned a normal result with
+  // `errors: []` — a run that silently did less than the graph said. A graph
+  // editor makes this one drag away: dropping the direction of the feedback edge
+  // that closes a research loop produces exactly this spec.
+  const cyclicSpec = () => ({
+    id: "cyclic",
+    name: "cyclic graph",
+    createdAt: 0,
+    updatedAt: 0,
+    nodes: [
+      { id: "in", kind: "input", title: "in" },
+      { id: "a", kind: "search", title: "a", config: { limit: 1 } },
+      { id: "b", kind: "analyse", title: "b", prompt: "extract {{results}}" },
+      { id: "out", kind: "output", title: "out", prompt: "answer {{findings}}" },
+    ] as SpecNode[],
+    edges: [
+      { id: "e1", source: "in", target: "a" },
+      { id: "e2", source: "a", target: "b" },
+      { id: "e3", source: "b", target: "a" },
+      { id: "e4", source: "in", target: "out" },
+    ],
+  });
+
+  it("refuses to run instead of quietly skipping the nodes on the cycle", async () => {
+    const sink = memorySink();
+    await expect(
+      runSpec({ spec: cyclicSpec(), goal: "g", drivers: fakeDrivers(), sink, traceId: "t-cyclic" }),
+    ).rejects.toThrow(/Cycle among next edges: a → b → a/);
+    // A refusal must not leave a half-run behind: nothing is emitted at all.
+    expect(sink.spans).toEqual([]);
+  });
+
+  it("still runs the same graph once the closing edge is marked feedback", async () => {
+    const spec = cyclicSpec();
+    const asLoop = { ...spec, edges: spec.edges.map((e) => (e.id === "e3" ? { ...e, kind: "feedback" as const } : e)) };
+    const sink = memorySink();
+    const result = await runSpec({ spec: asLoop, goal: "g", drivers: fakeDrivers(), sink, traceId: "t-loop" });
+    expect(result.errors).toEqual([]);
+    const ran = sink.spans.filter((s) => s.attributes?.arenaNodeId).map((s) => s.attributes?.arenaNodeId);
+    expect(ran).toContain("a");
+    expect(ran).toContain("b");
+  });
+});
