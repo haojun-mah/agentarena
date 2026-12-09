@@ -377,6 +377,151 @@ export function computeTotals(
   return totals;
 }
 
+/**
+ * A stored trace as something a reader can actually draw.
+ *
+ * `Trace` is a TypeScript interface, not a runtime contract, and the one place
+ * that had to enforce it — `POST /api/runs` — checks only the spans array and the
+ * id. So a capture from a harness that never wrote `totals`, a hand-edited file,
+ * or a trace written by an older version was stored and served as if it were
+ * complete, and every consumer believed the type: the sidebar formatted
+ * `run.totals.durationMs` in its first render and threw
+ * `Cannot read properties of undefined (reading 'durationMs')`, and opening the
+ * same run threw `reading 'harness'` on `trace.source` one render later. There is
+ * no error boundary in the viewer, so either one unmounted the whole app: the
+ * measured result was a 31-byte page with every run's row gone, from a single
+ * bad file in the runs directory.
+ *
+ * Repairing at the boundary means one repair, not one per field per consumer, and
+ * each repair is reported rather than silent: `repairs` names what was missing so
+ * a caller can surface it. Nothing here invents data. Missing collections become
+ * empty ones, a missing id falls back to a name or a constant, a missing start is
+ * taken from the spans and only then from the epoch, and totals are recomputed
+ * from the spans, which is the only other record of the run.
+ *
+ * The stored file is not rewritten: this returns a value, so what an agent sent
+ * stays on disk exactly as it was sent.
+ */
+export interface TraceRepair {
+  field: string;
+  problem: string;
+}
+
+export function readableTrace(raw: unknown): { trace: Trace; repairs: TraceRepair[] } {
+  const repairs: TraceRepair[] = [];
+  const source = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  if (raw === null || typeof raw !== "object") repairs.push({ field: "trace", problem: "not an object" });
+
+  const spans = Array.isArray(source.spans) ? (source.spans as Span[]) : [];
+  if (!Array.isArray(source.spans)) repairs.push({ field: "spans", problem: "missing or not an array" });
+
+  // Start/end can be recovered from the spans, and only then from the epoch:
+  // guessing `Date.now()` would put a stored run in the wrong decade on screen.
+  // Loops, not `Math.min(...starts)`: the spread throws `RangeError` past
+  // ~125k arguments, and a 140k-span trace is admitted by this repo's own ingest.
+  // Reintroducing that bug inside the boundary that exists to survive bad traces
+  // would turn one malformed field into a crash on every large trace.
+  let minSpanStart: number | null = null;
+  let maxSpanEnd: number | null = null;
+  for (const span of spans) {
+    if (typeof span.start === "number" && Number.isFinite(span.start)) {
+      minSpanStart = minSpanStart === null ? span.start : Math.min(minSpanStart, span.start);
+    }
+    if (typeof span.end === "number" && Number.isFinite(span.end)) {
+      maxSpanEnd = maxSpanEnd === null ? span.end : Math.max(maxSpanEnd, span.end);
+    }
+  }
+  const startedAt =
+    typeof source.startedAt === "number" && Number.isFinite(source.startedAt)
+      ? source.startedAt
+      : minSpanStart !== null
+        ? minSpanStart
+        : 0;
+  if (startedAt !== source.startedAt) {
+    repairs.push({
+      field: "startedAt",
+      problem:
+        typeof source.startedAt === "number"
+          ? `not finite (${String(source.startedAt)})`
+          : minSpanStart !== null
+            ? "missing; taken from the earliest span"
+            : "missing; no spans to read it from",
+    });
+  }
+  const endedAt =
+    source.endedAt === null
+      ? null
+      : typeof source.endedAt === "number" && Number.isFinite(source.endedAt)
+        ? source.endedAt
+        : maxSpanEnd;
+  if (endedAt !== source.endedAt) {
+    repairs.push({ field: "endedAt", problem: "missing; taken from the latest finished span" });
+  }
+
+  const rawSource = source.source !== null && typeof source.source === "object" ? (source.source as Record<string, unknown>) : null;
+  const harness = rawSource?.harness;
+  if (!rawSource || !["pi", "arena", "otel", "unknown"].includes(String(harness))) {
+    repairs.push({
+      field: "source",
+      problem: rawSource ? `harness ${JSON.stringify(harness)} is not a known harness` : "missing",
+    });
+  }
+  const traceSource = {
+    ...(rawSource ?? {}),
+    harness: (["pi", "arena", "otel", "unknown"].includes(String(harness)) ? harness : "unknown") as Trace["source"]["harness"],
+  };
+
+  const name = typeof source.name === "string" && source.name.length > 0 ? source.name : null;
+  if (name === null) repairs.push({ field: "name", problem: "missing or empty" });
+  const id = typeof source.id === "string" && source.id.length > 0 ? source.id : null;
+  if (id === null) repairs.push({ field: "id", problem: "missing or empty" });
+
+  for (const field of ["links", "issues"] as const) {
+    if (!Array.isArray(source[field])) repairs.push({ field, problem: "missing or not an array" });
+  }
+
+  const storedTotals = source.totals;
+  const derived = computeTotals(spans, startedAt, endedAt);
+  let totals: TraceTotals;
+  if (storedTotals === null || typeof storedTotals !== "object") {
+    // Nothing to preserve, so derive all of it: derives the trace's own numbers
+    // instead of zeros standing in for a failed read.
+    totals = derived;
+    repairs.push({ field: "totals", problem: storedTotals === null ? "null" : "missing" });
+  } else {
+    const stored = storedTotals as Partial<TraceTotals>;
+    const missing = (Object.keys(EMPTY_TOTALS) as Array<keyof TraceTotals>).filter(
+      (key) => typeof stored[key] !== "number" || !Number.isFinite(stored[key] as number),
+    );
+    if (missing.length === 0) {
+      totals = { ...EMPTY_TOTALS, ...stored };
+    } else {
+      // Keep every number that is there — a `cost` billed without per-span usage
+      // is not recoverable from the spans — and derive only the holes.
+      totals = { ...derived };
+      for (const key of Object.keys(EMPTY_TOTALS) as Array<keyof TraceTotals>) {
+        const value = stored[key];
+        if (typeof value === "number" && Number.isFinite(value)) totals[key] = value;
+      }
+      repairs.push({ field: "totals", problem: `missing ${missing.join(", ")}` });
+    }
+  }
+
+  const trace: Trace = {
+    ...(source as unknown as Trace),
+    id: id ?? (name ?? "untitled"),
+    name: name ?? (id ?? "untitled"),
+    startedAt,
+    endedAt,
+    source: traceSource,
+    spans,
+    links: Array.isArray(source.links) ? (source.links as Trace["links"]) : [],
+    issues: Array.isArray(source.issues) ? (source.issues as TraceIssue[]) : [],
+    totals,
+  };
+  return { trace, repairs };
+}
+
 /** Recompute derived fields on a trace after spans change. */
 export function refreshTrace(trace: Trace): Trace {
   const endedAt =

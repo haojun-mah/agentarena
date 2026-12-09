@@ -504,6 +504,141 @@ describe("a stored run that cannot be read back", () => {
   });
 });
 
+describe("a stored run is served as a trace the viewer can draw", () => {
+  /**
+   * `POST /api/runs` checked the spans array and the id and stored the body as
+   * given, and `listRuns`/`GET` served the file's fields as if they satisfied
+   * `Trace`. A capture with no `totals` reached the sidebar as `undefined`, the
+   * first render threw `Cannot read properties of undefined (reading
+   * 'durationMs')`, and with no error boundary the whole viewer unmounted: 31
+   * bytes of body text, every run's row gone, from one file. Serving the same
+   * run threw `reading 'harness'` on `trace.source` one render later.
+   *
+   * The repair itself is `readableTrace` in @agentarena/schema, tested field by
+   * field in packages/schema/test/tree.test.ts. What these tests pin is that the
+   * server actually routes both endpoints through it — the wiring is the half
+   * that was missing, and no unit test of the helper can prove it.
+   */
+  const full = (id: string) => ({
+    id,
+    name: `run ${id}`,
+    startedAt: 1000,
+    endedAt: 2000,
+    source: { harness: "arena" },
+    spans: [] as unknown[],
+    links: [],
+    issues: [],
+    totals: {
+      spanCount: 0,
+      llmCalls: 0,
+      toolCalls: 0,
+      errors: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      cost: 0,
+      durationMs: 1000,
+      busyMs: 0,
+    },
+  });
+  const put = (body: Record<string, unknown>): RequestInit => post("/api/runs", body);
+
+  it("lists totals for a stored run that had none", async () => {
+    const { totals, ...withoutTotals } = full("nototals");
+    const accepted = await json("/api/runs", put(withoutTotals));
+    expect(accepted.status).toBe(201);
+
+    const { body } = await json("/api/runs");
+    const run = body.runs.find((r: { id: string }) => r.id === "nototals");
+    // Every field the sidebar formats must be a finite number: one `undefined`
+    // in this object unmounts the app, so a shape assertion is not enough.
+    for (const [key, value] of Object.entries(run.totals)) {
+      expect(Number.isFinite(value), `${key} is ${String(value)}`).toBe(true);
+    }
+    expect(run.totals.spanCount).toBe(0);
+  });
+
+  it("lists totals for a run whose stored totals are null or partial", async () => {
+    await json("/api/runs", put({ ...full("nulltotals"), totals: null }));
+    await json("/api/runs", put({ ...full("partialtotals"), totals: { spanCount: 7 } }));
+    await json(
+      "/api/runs",
+      put({
+        ...full("realtotals"),
+        totals: undefined,
+        spans: [
+          { id: "a", traceId: "realtotals", parentId: null, kind: "tool", name: "a", start: 0, end: 4200, status: "ok" },
+        ],
+      }),
+    );
+
+    const { body } = await json("/api/runs");
+    const byId = new Map<string, any>(body.runs.map((r: any) => [r.id, r]));
+    expect(byId.get("nulltotals")?.totals.durationMs).toBe(1000);
+    // The one number a partial file did carry is kept, not overwritten by the
+    // derived one: the file is still the record.
+    expect(byId.get("partialtotals")?.totals.spanCount).toBe(7);
+    // And a derived total is the trace's own, not a constant: 4200 ms of tool
+    // time is visible here, where the file said nothing.
+    expect(byId.get("realtotals")?.totals.spanCount).toBe(1);
+    expect(byId.get("realtotals")?.totals.toolCalls).toBe(1);
+    expect(byId.get("realtotals")?.totals.durationMs).toBe(4200);
+  });
+
+  it("serves totals for a stored run that had none, so opening it cannot throw", async () => {
+    const { totals, ...withoutTotals } = full("openme");
+    await json("/api/runs", put(withoutTotals));
+    const { status, body } = await json("/api/runs/openme");
+    expect(status).toBe(200);
+    // TopBar reads six of these on the first render of a trace.
+    expect(body.trace.totals).toMatchObject({ spanCount: 0, llmCalls: 0, totalTokens: 0, cost: 0 });
+    expect(Number.isFinite(body.trace.totals.durationMs)).toBe(true);
+  });
+
+  it("serves a source the top bar can print for a run that stored none", async () => {
+    // The next dereference after the sidebar's totals, and the second field that
+    // blanked the page.
+    const { source, ...withoutSource } = full("nosource");
+    await json("/api/runs", put(withoutSource));
+    const { body } = await json("/api/runs/nosource");
+    expect(body.trace.source.harness).toBe("unknown");
+  });
+
+  it("names what it had to repair instead of silently cleaning the trace", async () => {
+    // A file that stored no totals is a fact about the producer. Serving a
+    // repaired trace is right; hiding the repair is not, because the operator's
+    // next question is why the numbers they are looking at were derived.
+    const { totals, ...withoutTotals } = full("repaired");
+    await json("/api/runs", put(withoutTotals));
+    const { body } = await json("/api/runs/repaired");
+    expect(body.repairs).toEqual([expect.objectContaining({ field: "totals" })]);
+  });
+
+  it("reports no repairs for a complete run", async () => {
+    await json("/api/runs", put(full("clean")));
+    const { body } = await json("/api/runs/clean");
+    // Absent, not an empty list: a viewer must not have to tell "nothing to
+    // repair" from "the field exists but is empty".
+    expect(body).not.toHaveProperty("repairs");
+    expect(body.trace).toMatchObject({ id: "clean", name: "run clean", startedAt: 1000 });
+  });
+
+  it("still stores what it was given, comments and all", async () => {
+    // Repairing on the way out must not become rewriting the file: what the
+    // agent sent is the record, and a derived total in the file would look like
+    // the producer's own measurement forever after.
+    const { totals, ...withoutTotals } = full("verbatim");
+    await json("/api/runs", put({ ...withoutTotals, note: "kept", totals: null }));
+    const raw = JSON.parse(await readFile(join(dataDir, "runs", "verbatim.json"), "utf8"));
+    expect(raw.note).toBe("kept");
+    expect(raw.totals).toBeNull();
+    const listed = await json("/api/runs");
+    expect(Number.isFinite(listed.body.runs.find((r: { id: string }) => r.id === "verbatim").totals.durationMs)).toBe(
+      true,
+    );
+  });
+});
+
 describe("saving a run is atomic", () => {
   it("leaves no temporary file behind and stores exactly one file per run", async () => {
     // Write a live run and finish it: the write path used by the arena itself.

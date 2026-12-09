@@ -6,6 +6,7 @@ import {
   buildTimelineRows,
   computeTotals,
   flattenForest,
+  readableTrace,
   refreshTrace,
   spanExtent,
   subtreeOf,
@@ -413,3 +414,136 @@ describe("spanExtent", () => {
   });
 });
 
+
+describe("readableTrace", () => {
+  /**
+   * The boundary that makes a stored JSON file a `Trace`.
+   *
+   * `Trace` is an interface, and `POST /api/runs` never enforced it: a captured
+   * trace with no `totals` was stored and served as one, the sidebar formatted
+   * `run.totals.durationMs` in its first render, and the viewer — which has no
+   * error boundary — unmounted entirely. These tests pin the repair at the
+   * boundary, field by field, so no consumer has to defend itself.
+   */
+  const ok = () => ({
+    id: "t1",
+    name: "run",
+    startedAt: 1000,
+    endedAt: 4000,
+    source: { harness: "pi" },
+    spans: [span({ id: "a", start: 1000, end: 4000 })],
+    links: [],
+    issues: [],
+    totals: {
+      spanCount: 1,
+      llmCalls: 0,
+      toolCalls: 1,
+      errors: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      cost: 0,
+      durationMs: 3000,
+      busyMs: 3000,
+    },
+  });
+
+  it("leaves a complete trace alone and reports nothing", () => {
+    const raw = ok();
+    const { trace, repairs } = readableTrace(raw);
+    expect(repairs).toEqual([]);
+    expect(trace).toEqual(raw);
+  });
+
+  it("fills in totals that were never stored, from the spans", () => {
+    // Not zeros: 3000 is the trace's own duration, and a zero here reads as a
+    // measurement of a run that took three seconds.
+    const raw = ok();
+    delete (raw as Record<string, unknown>).totals;
+    const { trace, repairs } = readableTrace(raw);
+    expect(trace.totals.spanCount).toBe(1);
+    expect(trace.totals.toolCalls).toBe(1);
+    expect(trace.totals.durationMs).toBe(3000);
+    expect(repairs).toEqual([{ field: "totals", problem: "missing" }]);
+  });
+
+  it("fills only the holes in partial totals and keeps the numbers it has", () => {
+    const raw = ok();
+    (raw as Record<string, unknown>).totals = { spanCount: 9, cost: 0.5 };
+    const { trace, repairs } = readableTrace(raw);
+    expect(trace.totals.spanCount).toBe(9);
+    expect(trace.totals.cost).toBe(0.5);
+    // Derived, because the file did not say.
+    expect(trace.totals.toolCalls).toBe(1);
+    expect(trace.totals.durationMs).toBe(3000);
+    expect(repairs[0]).toMatchObject({ field: "totals" });
+    expect(repairs[0]!.problem).toContain("durationMs");
+  });
+
+  it("replaces a null totals with derived ones", () => {
+    const raw = ok();
+    (raw as Record<string, unknown>).totals = null;
+    expect(readableTrace(raw).trace.totals.durationMs).toBe(3000);
+  });
+
+  it("defaults a missing source to the unknown harness", () => {
+    // `trace.source.harness` is read on the first render of the top bar, so this
+    // is the second field that blanked the app.
+    const raw = ok();
+    delete (raw as Record<string, unknown>).source;
+    const { trace, repairs } = readableTrace(raw);
+    expect(trace.source.harness).toBe("unknown");
+    expect(repairs).toEqual([{ field: "source", problem: "missing" }]);
+  });
+
+  it("rejects a harness the type does not allow, and keeps the rest of the source", () => {
+    const raw = ok();
+    raw.source = { harness: "claude-code" } as never;
+    const { trace, repairs } = readableTrace(raw);
+    expect(trace.source.harness).toBe("unknown");
+    expect(repairs[0]!.field).toBe("source");
+  });
+
+  it("defaults the collections and the labels instead of leaving them undefined", () => {
+    const raw: Record<string, unknown> = { spans: [] };
+    const { trace, repairs } = readableTrace(raw);
+    expect(trace.links).toEqual([]);
+    expect(trace.issues).toEqual([]);
+    expect(trace.name.length).toBeGreaterThan(0);
+    expect(trace.id.length).toBeGreaterThan(0);
+    expect(repairs.map((r) => r.field).sort()).toEqual(["endedAt", "id", "issues", "links", "name", "source", "startedAt", "totals"]);
+  });
+
+  it("recovers the time window from the spans when the trace lost it", () => {
+    const raw = ok();
+    delete (raw as Record<string, unknown>).startedAt;
+    delete (raw as Record<string, unknown>).endedAt;
+    const { trace } = readableTrace(raw);
+    expect(trace.startedAt).toBe(1000);
+    expect(trace.endedAt).toBe(4000);
+  });
+
+  it("merges issues rather than overwriting them", () => {
+    const raw = ok();
+    const { trace } = readableTrace({ ...raw, issues: [{ code: "orphan-span", severity: "warning", message: "x" }] });
+    expect(trace.issues).toHaveLength(1);
+  });
+
+  it("survives the three shapes a broken file takes: null, array, string", () => {
+    for (const raw of [null, [], "not a trace", 42]) {
+      const { trace, repairs } = readableTrace(raw);
+      expect(trace.spans).toEqual([]);
+      expect(trace.totals.spanCount).toBe(0);
+      expect(repairs.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("does not spread span starts, so a 140k-span trace is not a crash here", () => {
+    // The boundary must not reintroduce the RangeError that iteration 18 removed
+    // from the timeline: this function runs on the very same traces.
+    const spans = Array.from({ length: 140_000 }, (_, i) => span({ id: `s${i}`, start: i, end: i + 1 }));
+    const { trace } = readableTrace({ spans });
+    expect(trace.startedAt).toBe(0);
+    expect(trace.endedAt).toBe(140_000);
+  });
+});

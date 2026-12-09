@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { Span, Trace } from "@agentarena/schema";
-import { refreshTrace, SPAN_KINDS, SPAN_STATUSES, validateSpans } from "@agentarena/schema";
+import { readableTrace, refreshTrace, SPAN_KINDS, SPAN_STATUSES, validateSpans } from "@agentarena/schema";
 import { listSessionFiles, loadSessionTrace, newestSessionFile } from "@agentarena/pi-trace";
 
 /**
@@ -200,7 +200,11 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
         sendJson(res, 500, { error: "run_unreadable", id, message: loaded.message });
         return;
       }
-      sendJson(res, 200, { trace: loaded.trace });
+      const { trace, repairs } = readableTrace(loaded.trace);
+      // Name what had to be repaired rather than serving a silently cleaned
+      // trace: a run that stored no totals is a fact about the producer, and an
+      // operator hunting a broken capture needs to see it.
+      sendJson(res, 200, { trace, ...(repairs.length ? { repairs } : {}) });
       return;
     }
     if (runMatch && req.method === "DELETE") {
@@ -413,11 +417,15 @@ async function listRuns(runsDir: string): Promise<{ runs: RunSummary[]; unreadab
     if (!file.endsWith(".json")) continue;
     try {
       const text = await readFile(join(runsDir, file), "utf8");
-      const trace = withTotals(JSON.parse(text) as Trace);
+      // Every field of the summary goes through the same boundary the run
+      // endpoint uses. Reading `trace.id`/`name`/`startedAt` off the raw JSON was
+      // the same mistake as reading its `totals`: the type says they are there,
+      // nothing enforced it, and the sidebar formats all of them.
+      const { trace } = readableTrace(JSON.parse(text));
       summaries.push({
         id: trace.id,
         name: trace.name,
-        harness: trace.source?.harness ?? "unknown",
+        harness: trace.source.harness,
         startedAt: trace.startedAt,
         endedAt: trace.endedAt,
         totals: trace.totals,

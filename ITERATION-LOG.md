@@ -1120,6 +1120,126 @@ failing names. All fourteen gate outputs recorded in iterations 11–18 re-run
 byte-identically under the extended check, so this iteration's verdict and every
 earlier sealed hash still verify.
 
+## Iteration 19 — the timeline drew one row per span, so a 140k-span trace killed the tab
+
+**Stage that promoted it:** run `run_mxfttpde_0889e41f3626` (verdict pass, 3/3, 1.00) →
+lesson `lesson_mxftuedm_d6d151f61304` (curate: merge) → evaluate on case
+`timeline-unvirtualized` plus all eighteen re-executed suite cases (0.67 → 1.00, no
+critical regression) → `promote --approve` → **brain v19**. Ablation valid on the same
+case set (stub 0.00 vs baseline 0.67, delta +0.667, no stub false positive).
+
+Iteration 18 made the timeline *open* a large trace by measuring its axis in one loop.
+It did not make the timeline *usable*: `TimelineView` still put one row — thirteen DOM
+elements — per span in the document.
+
+**Problem, measured in real Chrome (Chromium 1255) against the viewer built from
+`e4e1f30` and served by `packages/server`:**
+
+| trace | spans | DOM nodes | heap | rows painted | worst scroll frame |
+| --- | --- | --- | --- | --- | --- |
+| ctl2k | 2,000 | 53,176 | 18 MB | 248 ms | 20 ms |
+| ctl10k | 10,000 | 354,113 | 96 MB | 1,203 ms | **105 ms** |
+| big140k | 140,000 | **1,130,015** | **398 MB** | never — renderer crashed | — |
+
+`big140k` reached `Inspector.targetCrashed` and `Page.captureScreenshot` answered
+`{"code":-32603,"message":"Internal error"}`. Server-side rendering of the same
+component, timed in the suite's own module system: 1,000 spans → 194 ms / 1.1 MB of
+HTML, 10,000 → 1,042 ms / 11.1 MB, **140,000 → 17.7 s / 155 MB** with 1,637 MB resident.
+
+Every size is admitted by this repo's own ingest: `MAX_BODY_BYTES = 32 MiB` takes the
+23.2 MB, 140,000-span `POST /api/runs` with `201 Created`; `loadSessionTrace` has no cap
+at all; `LARGE_TRACE_SPANS = 120` with `defaultViewFor() === "timeline"` makes this the
+default view for exactly those traces; and there is no error boundary in
+`apps/viewer/src`, so the crash was a blank tab rather than a message.
+
+**Fix.** `timelineWindow()` in `apps/viewer/src/lib/window.ts` computes the rows a
+viewport can show (plus `TIMELINE_OVERSCAN`), clamped to the real scroll range and to the
+list length, falling back to the top for a negative or `NaN` offset. `TimelineView` draws
+that slice absolutely positioned inside a full-height spacer, so the scrollbar, the axis
+and each row's offset still describe every row; the scroll container moved inside the
+component so the axis stays above it, and the viewport is measured on layout with a
+`ResizeObserver` as well as on scroll. Measured after: `big140k` opens in 930 ms with 34
+drawn rows, 1,299 DOM nodes, 122 MB heap, 69 KB of markup and a 17 ms worst frame; ctl10k
+goes from a 105 ms frame to 20 ms.
+
+One bug of my own, found by screenshotting the result rather than trusting the numbers: an
+absolutely positioned grid row is shrink-to-fit, so `240px minmax(0,1fr)` collapsed its
+second track to zero and every bar rendered 0 px wide. Row width went 243 → 730 px after
+`left: 0; right: 0` on `.timeline-row`.
+
+**Arms.** Baseline: build 0, typecheck 0, tests exit 1 — 186 passed / 6 failed, the six
+being exactly the declared-new tests, all failing by name (the window module does not
+exist, so those three import it inside the test body; a static import would have failed
+collection and reported no test name at all). Current: 192 passed / 0 failed across five
+packages (schema 57, arena 34, pi-trace 33, viewer 27, server 41), build and typecheck
+clean, gate exit 0.
+
+## Iteration 20 — one malformed run file blanked the whole viewer
+
+**Stage that promoted it:** run `run_mxfuelve_538549f6bf69` (verdict pass, 3/3, 1.00) →
+lesson `lesson_mxfuer4e_3b6dd1ea7ae6` (curate: merge) → evaluate on case
+`stored-trace-not-a-trace` plus all nineteen re-executed suite cases (0.67 → 1.00, no
+critical regression) → `promote --approve` → **brain v20**. Ablation valid on the same
+case set.
+
+**Problem.** `Trace` is a TypeScript interface, not a runtime contract, and the one place
+that had to enforce it never did: `traceProblem` in `packages/server/src/server.ts` checks
+only that `spans` is an array and that `id` is a storable, ≤160-character string, and
+`saveTrace` writes the body verbatim. So these are all stored with `201 Created` and served
+back as a `Trace`:
+
+- no `totals` (served as `undefined`),
+- `totals: null`,
+- partial totals (`{spanCount: 7}`),
+- no `source`.
+
+The sidebar formats `run.totals.durationMs` during its first render
+(`apps/viewer/src/components/Sidebar.tsx:100`), and there is no error boundary, so one such
+file took down the entire app. Measured in real Chrome with one bad file among eight runs:
+
+| | before | after clicking the row |
+| --- | --- | --- |
+| `document.body.innerText.length` | 4,329 | **0** |
+| sidebar rows rendered | 8 | 0 |
+| exception | — | `TypeError: Cannot read properties of undefined (reading 'durationMs')` |
+
+Opening the same run reached the next dereference, `trace.source.harness`
+(`apps/viewer/src/components/TopBar.tsx:39`), and threw `reading 'harness'`. Both
+reproduced; the file is a valid capture in every way except the fields `Trace` requires.
+
+**Fix.** One repair at one boundary instead of a guard per field per consumer:
+`readableTrace(raw: unknown)` in `packages/schema/src/tree.ts` returns
+`{ trace: Trace; repairs: TraceRepair[] }`. Missing totals are derived from the spans — the
+trace's own duration and call counts, not zeros standing in for a failed read — while a
+stored number is kept where it exists, because a `cost` billed without per-span usage
+cannot be recovered from the spans. A missing or unknown `source.harness` becomes
+`"unknown"` with the rest of the source preserved; `links`/`issues` default to `[]`;
+`name`/`id` fall back to each other; a missing time window is recovered from the spans
+before falling back to the epoch, never to `Date.now()`, which would put a stored run in the
+wrong decade on screen. Both endpoints route through it (`listRuns` builds every summary
+field from the repaired trace; `GET /api/runs/:id` serves it and reports `repairs` when
+non-empty), and the file on disk is never rewritten — a derived total written back would
+look like the producer's own measurement forever after. The span extents in the boundary are
+loops, not `Math.min(...starts)`: reintroducing that `RangeError` inside the function that
+exists to survive bad traces would turn one malformed field into a crash on every large
+trace.
+
+**Arms.** Baseline: build 0, typecheck 0, tests exit 1 — 193 passed / 17 failed, the
+seventeen being exactly the declared-new tests (schema 11, server 6) failing by name.
+Current: **210 passed / 0 failed** (schema 68, arena 34, pi-trace 33, viewer 27, server 48),
+build and typecheck clean, gate exit 0.
+
+Eighteen tests were written for this iteration and seventeen are declared as witnesses. The
+eighteenth — `reports no repairs for a complete run` — passes on the unmodified tree, because
+a raw served trace simply has no `repairs` field, so declaring it as a witness would inflate
+the baseline failure count with a test that never fails. It is kept in the suite as a guard
+against over-reporting repairs, and excluded from `new_test_ids`.
+
+## Round-3 summary (iterations 19–20)
+
+Two iterations, two promotions, brain v19 → v20, branch `agentarena/self-improve-3`, suite
+187 → 210 passed / 0 failed.
+
 ## Round-2 summary (iterations 11–18)
 
 Eight further iterations, eight promotions, brain v11 → v18, on branch
