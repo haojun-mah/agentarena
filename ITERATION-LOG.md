@@ -1,7 +1,7 @@
 # agentarena self-improvement log
 
-Fourteen iterations of the self-improve loop against this repo, in two rounds:
-iterations 1–10 on branch `agentarena/self-improve`, iterations 11–14 continuing
+Fifteen iterations of the self-improve loop against this repo, in two rounds:
+iterations 1–10 on branch `agentarena/self-improve`, iterations 11–15 continuing
 on `agentarena/self-improve-2` after that branch was audited. Each iteration is
 one small, real change: a defect or measured problem found by reading the code,
 fixed, and proven with two **executed** arms of the same tree (baseline = source
@@ -18,7 +18,7 @@ earlier lesson auto-included as a re-executed regression case) → `promote`
 (autonomy 2: owner-approved). Workspace state lives in `.self-improve/`
 (git-ignored). Evidence per iteration: `.self-improve/work/iter<N>/{baseline,current}/`.
 
-Baseline for iteration 1: 76 tests, typecheck clean. As of iteration 14: 161
+Baseline for iteration 1: 76 tests, typecheck clean. As of iteration 15: 166
 tests across five packages.
 
 ---
@@ -748,13 +748,82 @@ suite at all — a change to the harness, not only to the code.
   new ones; the other nine pin ordinary-case behaviour that already passed, so
   they are regression pins rather than duplicates of the failures.
 
-## Round-2 summary (iterations 11–14)
+## Iteration 15 — the model prompt travelled in argv, so a long research prompt could not run
 
-Four further iterations, four promotions, brain v11 → v14, on branch
-`agentarena/self-improve-2` off the audited round-1 head `5b78548`. The three
-defects were all in the two halves of the graph contract — the schema that
-validates a graph and the runner that executes it — and the fourth was in the
-viewer's number formatting, a package the suite had never touched.
+**Stage that promoted it:** run `run_mxfn3rio_acd0f2813dd9` (verdict pass, 3/3,
+1.00) → lesson `lesson_mxfn4182_89edf2202336` (curate: merge) → evaluate on case
+`driver-prompt-transport` plus all fourteen re-executed suite cases (0.67 → 1.00,
+no critical regression) → `promote --approve` → **brain v15**. Ablation valid on
+the same case set (stub 0.00 vs baseline 0.67, delta +0.667, no stub false
+positive).
+
+**Problem.** `packages/arena/src/drivers.ts` runs every model node as
+`pi -p "<entire prompt>"`, so the prompt was one argv entry. A research node's
+prompt is the goal plus the findings gathered so far, which grows every round;
+Linux caps a single argv string at 131072 bytes, so a long run died partway
+through. Probed against the real driver and a real spawn on this host:
+
+    130_000 chars -> ran
+    140_000 chars -> threw "spawn E2BIG"
+    200_000 chars -> threw "spawn E2BIG"
+
+The caller saw only `spawn E2BIG`: no driver role, no command, no hint that the
+prompt was the problem. The same `run()` helper forwarded `spawn`'s raw Node
+error, so every start failure was equally anonymous — a missing model binary and
+a missing search binary both reported the bare
+`spawn agentarena-no-such-binary ENOENT`, and an operator had to know Node's
+errno table and guess which of the three drivers had placed the call.
+
+**Change.** The prompt now goes to the child on **stdin** and argv shrinks to
+`-p` plus `--model <id>`, so prompt size stops being bounded by `ARG_MAX`;
+`pi -p` already reads piped stdin and puts it ahead of the message, which was
+verified against the real binary rather than assumed (a 151,960-byte prompt —
+past the old ceiling — is answered from its own tail). `run()` takes the role it
+is running for and wraps start failures in `CommandStartError`, mapping errno to
+a sentence: `ENOENT` → `no such command on PATH`, `EACCES` → `not executable`,
+`E2BIG` → `argument list too long for the kernel (put the payload on stdin)`. A
+child that exits without reading stdin (`/bin/true`, `echo`) no longer crashes
+the driver with EPIPE; the exit code and stderr already describe that case, so
+the stdin error is swallowed and `close` resolves as before. A non-zero exit
+still surfaces the child's own stderr.
+
+**Evidence.**
+- Baseline arm (arena source stashed, new tests present): `pnpm -r --no-bail run
+  test` exit 1 — 162 passed, 4 failed (`packages/arena` 4 failed | 26 passed of
+  30, every other package green). Build 0, typecheck 0, gate 0, the gate
+  reporting `baseline: 4 failing test(s), all declared new`.
+- Candidate arm: exit 0 — 166 passed, 0 failed (schema 47, viewer 18, arena 30,
+  pi-trace 33, server 38). Build 0, typecheck 0, gate 0.
+- Measured scores from the arms' own witnesses: baseline 0.667 (2/3), candidate
+  1.000 (3/3), computed by `loopctl.py` from the recorded exit codes and output
+  sha256s.
+- The re-executed suite grew to fourteen historical cases (all ten round-1
+  lessons plus iterations 11–14), each still 0.67 → 1.00 against its own baseline
+  arm.
+- Five tests in `describe("piModelDriver process contract")` in
+  `packages/arena/test/drivers.test.ts`, using a stand-in command in a temp dir
+  that records its own argv and echoes stdin, so no test needs a model or the
+  network. Four failed on the unmodified tree; the fifth pins that a non-zero
+  exit still surfaces stderr, which is behaviour this change had to preserve.
+- The first candidate arm was not clean, and the recorded arm is the one after
+  the fix: `tsc` rejected the new error class with `TS4114: This member must have
+  an 'override' modifier`, so build and typecheck exited 2. Adding `override` to
+  `cause` and re-running `evidence.sh 15 current` produced the arm quoted above.
+
+**A second defect found while probing, not fixed here.** Running `cat` as the
+model command still reports `cat failed: error: unexpected argument '-p' found`,
+which describes the symptom rather than "that command is not pi". It is a
+different defect from this one (a wrong-binary check, not prompt transport) and
+is left for a later iteration rather than folded in.
+
+## Round-2 summary (iterations 11–15)
+
+Five further iterations, five promotions, brain v11 → v15, on branch
+`agentarena/self-improve-2` off the audited round-1 head `5b78548`. Three
+defects were in the two halves of the graph contract — the schema that validates
+a graph and the runner that executes it — one was in the viewer's number
+formatting, a package the suite had never touched, and the last was in the driver
+layer that shells out to the model.
 
 | # | Defect | Where | Tests before → after |
 | --- | --- | --- | --- |
@@ -762,25 +831,29 @@ viewer's number formatting, a package the suite had never touched.
 | 12 | a cyclic `next` edge validated clean and ran 2 of 4 nodes | `packages/schema/src/arena.ts` | 130 → 135 |
 | 13 | a nested loop ran 2 passes of the 6 it drew; `maxRounds` past 12 was clamped and reported as honoured | `packages/arena/src/runner.ts`, `packages/schema/src/arena.ts` | 136 → 143 |
 | 14 | formatters picked a unit from the raw value then rounded inside it (`60.0s`, `1m 60s`, `1000k`, `1024.0 KB`, `+-1500ms`); the viewer had no tests at all | `apps/viewer/src/lib/format.ts`, `apps/viewer/package.json` | 152 → 161 |
+| 15 | the model prompt was one argv entry, so a prompt past 128 KiB threw `spawn E2BIG`; start failures reported a bare `spawn … ENOENT` | `packages/arena/src/drivers.ts` | 162 → 166 |
 
 Each row's before-figure is its own baseline arm's passed total (source stashed,
 that iteration's new tests present and failing) and its after-figure is its own
 candidate arm's, both readable in `.self-improve/work/iter<N>/`. The before-figure
-climbs across the four rows (123, 130, 136, 152) simply because the suite kept
+climbs across the rows (123, 130, 136, 152, 162) simply because the suite kept
 growing as each earlier iteration's tests landed; each pair is a real
-baseline/candidate arm on the same tree, and the failures are in the rows above,
-not in this column. There are no hardcoded scores anywhere in
-this record: baseline 0.667 and candidate 1.000 are what `loopctl.py` computed
-from the recorded exit codes and output sha256s.
+baseline/candidate arm on the same tree. There are no hardcoded scores anywhere
+in this record: baseline 0.667 and candidate 1.000 are what `loopctl.py`
+computed from the recorded exit codes and output sha256s.
 
 Honest limits of round 2. The candidate arm's "before" counts come from a suite
-that grew during the round, so the four rows are not a single continuous
-measurement; each is a paired baseline/candidate arm, which is what the promotion
-policy judges. Iteration 14 needed a new devDependency (`vitest` in
-`apps/viewer`), the only such change in either round — `pnpm-lock.yaml` grew by
-33 lines for it. And the loop's own scoring is still caller-computed evidence:
-the CLI verifies the shape and hashes of what is submitted, not that the
-generator's reasoning was sound, which is why every arm's raw output is kept.
+that grew during the round, so the rows are not a single continuous measurement;
+each is a paired baseline/candidate arm, which is what the promotion policy
+judges. Iteration 14 needed a new devDependency (`vitest` in `apps/viewer`), the
+only such change in either round — `pnpm-lock.yaml` grew by 33 lines for it. The
+loop's own scoring is still caller-computed evidence: the CLI verifies the shape
+and hashes of what is submitted, not that the generator's reasoning was sound,
+which is why every arm's raw output is kept. And iteration 15's real check of the
+stdin route needs the `pi` binary, so it ran as a probe against the installed CLI
+rather than in the suite; the suite's tests use a stand-in that records argv and
+echoes stdin, which proves the transport but not `pi`'s own handling of a piped
+prompt.
 
 ## Summary (round 1, iterations 1–10)
 
