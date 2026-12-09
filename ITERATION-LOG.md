@@ -1,21 +1,25 @@
 # agentarena self-improvement log
 
-Ten iterations of the self-improve loop against this repo. Each iteration is one
-small, real change: a defect or measured problem found by reading the code,
+Fourteen iterations of the self-improve loop against this repo, in two rounds:
+iterations 1–10 on branch `agentarena/self-improve`, iterations 11–14 continuing
+on `agentarena/self-improve-2` after that branch was audited. Each iteration is
+one small, real change: a defect or measured problem found by reading the code,
 fixed, and proven with two **executed** arms of the same tree (baseline = source
 change stashed, candidate = source change applied). Nothing here is a claim the
 harness did not observe: every verdict below is built from the exit codes and
 stdout of `pnpm -r --no-bail run test`, `pnpm -r run build` and
 `pnpm -r run typecheck`, with the sha256 of that output recorded in the
-iteration's results file.
+iteration's results file. Every score is recomputed by `loopctl.py` from those
+witnesses; no number in this log is a hand-written constant.
 
 Loop: `run` (Generator + adversarial Verifier) → `reflect` (Coach lesson) →
-`curate` → `evaluate` (isolated baseline/candidate arms on real cases) →
-`promote` (autonomy 2: owner-approved). Workspace state lives in
-`.self-improve/` (git-ignored). Evidence per iteration:
-`.self-improve/work/iter<N>/{baseline,current}/`.
+`curate` → `evaluate` (isolated baseline/candidate arms on real cases, with every
+earlier lesson auto-included as a re-executed regression case) → `promote`
+(autonomy 2: owner-approved). Workspace state lives in `.self-improve/`
+(git-ignored). Evidence per iteration: `.self-improve/work/iter<N>/{baseline,current}/`.
 
-Baseline for iteration 1: 76 tests, typecheck clean.
+Baseline for iteration 1: 76 tests, typecheck clean. As of iteration 14: 161
+tests across five packages.
 
 ---
 
@@ -596,7 +600,7 @@ anything, so a failed run leaves no half-trace behind.
 
 **Evidence.**
 - Baseline arm (source stashed, new tests present): `pnpm -r --no-bail run test`
-  exit 1 — 123 passed, 5 failed, all five declared new. Build 0, typecheck 0,
+  exit 1 — 130 passed, 5 failed, all five declared new. Build 0, typecheck 0,
   gate 0.
 - Candidate arm: exit 0 — 135 passed, 0 failed (schema 42, arena 22, pi-trace 33,
   server 38). Build 0, typecheck 0, gate 0.
@@ -690,7 +694,95 @@ shape and ordering for the default research spec are unchanged.
   unmodified tree as well; it was removed from the declared set rather than
   counted, because a test that never fails proves nothing about the fix.
 
-## Summary
+## Iteration 14 — every formatter could print one unit too high, and the viewer had no tests at all
+
+**Stage that promoted it:** run `run_mxfme5je_d3e975f8dab6` (verdict pass, 3/3,
+1.00) → lesson `lesson_mxfme9yj_095c1945e82e` (curate: merge) → evaluate on case
+`viewer-number-formatting` plus all thirteen re-executed suite cases (0.67 → 1.00,
+no critical regression) → `promote --approve` → **brain v14**. Ablation valid on
+the same case set (case-set fingerprint `57913e8e606ce98aed838653608d851c7161589c6358f3f79bb64ec7f3d745cd`, stub 0.00 vs baseline
+0.67, delta +0.667, no stub false positive).
+
+**Problem.** `apps/viewer` had no `test` script and no test framework, so
+`pnpm -r run test` skipped it silently and none of its formatting had ever been
+executed by a test. Probing the real module on the unmodified tree found one
+defect shape repeated in three formatters and a fourth of its own:
+
+    formatDuration(59_960)      -> "60.0s"      (a sub-minute reading sixty seconds)
+    formatDuration(119_600)     -> "1m 60s"
+    formatDuration(3_599_500)   -> "59m 60s"
+    formatTokens(999_500)       -> "1000k"
+    formatBytes(1_048_575)      -> "1024.0 KB"
+    formatBytes(1_073_741_823)  -> "1024.0 MB"
+    formatOffset(-1_500, 0)     -> "+-1500ms"
+
+Each formatter chose its display unit from the raw value and *then* rounded the
+remainder inside that unit, so a value just under a boundary rounded up into a
+unit that was already fixed and printed one unit too high. `formatOffset` had a
+second bug on top: it tested `delta < 1000` to decide the millisecond form, which
+is true for every negative delta, so any span that started before the trace
+origin printed two signs.
+
+**Change.** Each formatter now rounds first and takes its unit from the rounded
+value, through a shared `round1` helper; `formatDuration` carries 60 seconds into
+a minute and 60 minutes into an hour exactly once (rounding twice turned
+`5_430_000` into `"1h 31m"`), `formatTokens` prints `1.00M` when the k-form would
+reach four digits, `formatBytes` gained the GB step it was missing, and
+`formatOffset` picks its sign once and defers to `formatDuration` past a minute.
+`apps/viewer` gained `vitest` and a `test` script so the package is in the
+suite at all — a change to the harness, not only to the code.
+
+**Evidence.**
+- Baseline arm (viewer source stashed, new tests present): `pnpm -r --no-bail run
+  test` exit 1 — 152 passed, 9 failed (`apps/viewer` 9 failed | 9 passed of 18,
+  every other package green). Build 0, typecheck 0, gate 0, with the gate
+  reporting `baseline: 9 failing test(s), all declared new`.
+- Candidate arm: exit 0 — 161 passed, 0 failed (schema 47, viewer 18, pi-trace
+  33, arena 25, server 38). Build 0, typecheck 0, gate 0.
+- Measured scores from the arms' own witnesses: baseline 0.667 (2/3), candidate
+  1.000 (3/3), computed by `loopctl.py` from the exit codes and output hashes.
+- The re-executed suite grew to thirteen historical cases (all ten round-1
+  lessons plus iterations 11, 12 and 13), each still 0.67 → 1.00 against its own
+  baseline arm.
+- Nine of the eighteen tests failed on the unmodified tree and are the declared
+  new ones; the other nine pin ordinary-case behaviour that already passed, so
+  they are regression pins rather than duplicates of the failures.
+
+## Round-2 summary (iterations 11–14)
+
+Four further iterations, four promotions, brain v11 → v14, on branch
+`agentarena/self-improve-2` off the audited round-1 head `5b78548`. The three
+defects were all in the two halves of the graph contract — the schema that
+validates a graph and the runner that executes it — and the fourth was in the
+viewer's number formatting, a package the suite had never touched.
+
+| # | Defect | Where | Tests before → after |
+| --- | --- | --- | --- |
+| 11 | every tree projection recursed per depth; a 6k-entry session threw | `packages/schema/src/tree.ts` | 123 → 128 |
+| 12 | a cyclic `next` edge validated clean and ran 2 of 4 nodes | `packages/schema/src/arena.ts` | 130 → 135 |
+| 13 | a nested loop ran 2 passes of the 6 it drew; `maxRounds` past 12 was clamped and reported as honoured | `packages/arena/src/runner.ts`, `packages/schema/src/arena.ts` | 136 → 143 |
+| 14 | formatters picked a unit from the raw value then rounded inside it (`60.0s`, `1m 60s`, `1000k`, `1024.0 KB`, `+-1500ms`); the viewer had no tests at all | `apps/viewer/src/lib/format.ts`, `apps/viewer/package.json` | 152 → 161 |
+
+Each row's before-figure is its own baseline arm's passed total (source stashed,
+that iteration's new tests present and failing) and its after-figure is its own
+candidate arm's, both readable in `.self-improve/work/iter<N>/`. The before-figure
+climbs across the four rows (123, 130, 136, 152) simply because the suite kept
+growing as each earlier iteration's tests landed; each pair is a real
+baseline/candidate arm on the same tree, and the failures are in the rows above,
+not in this column. There are no hardcoded scores anywhere in
+this record: baseline 0.667 and candidate 1.000 are what `loopctl.py` computed
+from the recorded exit codes and output sha256s.
+
+Honest limits of round 2. The candidate arm's "before" counts come from a suite
+that grew during the round, so the four rows are not a single continuous
+measurement; each is a paired baseline/candidate arm, which is what the promotion
+policy judges. Iteration 14 needed a new devDependency (`vitest` in
+`apps/viewer`), the only such change in either round — `pnpm-lock.yaml` grew by
+33 lines for it. And the loop's own scoring is still caller-computed evidence:
+the CLI verifies the shape and hashes of what is submitted, not that the
+generator's reasoning was sound, which is why every arm's raw output is kept.
+
+## Summary (round 1, iterations 1–10)
 
 Ten iterations, ten promotions, one branch. Brain accumulated v1 → v10 with every
 lesson accepted, and each iteration re-executed the whole earlier suite as
