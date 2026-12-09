@@ -276,7 +276,7 @@ So "1,299 DOM nodes" is really "≈1,250 CDP nodes, i.e. ≈843 elements". The i
 describes is enormous and unambiguous — 140,000 rows → 34 rows, crash → 930 ms — and does
 not depend on this number. Wording only: call it CDP nodes, or quote 843 elements.
 
-### F4-R3 — a missing-`totals` repair exists, and the record describes the boundary as complete
+### F4-R3 — the boundary is narrower than "the single place a stored trace becomes drawable"
 
 Iteration 20's boundary is real for the shape the task names — no `totals`, `totals:
 null`, partial totals, no `source` — and I confirmed those all serve correctly with named
@@ -300,25 +300,35 @@ general ("survives the three shapes a broken file takes: null, array, string" is
 name, and none of the three is a null *element*). Not a hole in the viewer's stability;
 a gap between what the boundary is claimed to guarantee and what it guarantees.
 
-### F5-R3 — the iteration-19 baseline arm's own numbers are inconsistent in the log
+### F5-R3 — the 186 / 187 / 183 reconciliation is correct, but it is spread over three places
 
-`ITERATION-LOG.md` says the iteration-19 current arm ran "192 passed / 0 failed across
-five packages (schema 57, arena 34, pi-trace 33, viewer 27, server 41)" — the listed
-per-package numbers sum to **192**. Good. But the base arm at `e4e1f30` for the same
-iteration is quoted in the arm files as 186 passed / 6 failed = **192**, while the
-same commit outside that arm has 187 tests and the arm's own six witnesses are net +5.
-186 + 6 = 192 = 187 − 1 + 6, which is right. No error here — but the log states the
-arithmetic in prose twice, in two places, with different numbers (186 vs 187 vs 183), and
-a reader has to reconstruct it. `871766d` is exactly that reconciliation commit, so this
-is a clarity concern, not a correctness one: the third commit in the round exists purely
-to explain a number, which argues for stating the four counts once in a table.
+**The arithmetic is correct.** I re-derived it from the arm files and from running the
+base tree myself:
+
+- `e4e1f30` with packages built: **187** tests (57 + 34 + 33 + 22 + 41), all passing.
+- The iteration-19 baseline arm carries the six new witnesses, one of which *replaces* the
+  now-obsolete `draws one row per span…` assertion. So that arm has 187 − 1 + 6 = **192**
+  tests, of which 6 fail: **186 passed / 6 failed**. Matches the arm file exactly.
+- The current arm has 187 − 1 + 6 = 192, 0 failing: **192 passed**. Matches.
+- `e4e1f30` **without** built packages: **183** (viewer drops 22 → 18), because
+  `apps/viewer/test/timeline.test.tsx` fails to collect when `@agentarena/schema` has no
+  `dist`. Matches, including which package drops.
+- Head `871766d`: 187 + 5 + 18 = **210** (viewer +5 net, schema +11, server +7). Matches.
+
+So there is no error to correct — but the record states this in prose across three places
+(PR body, the 183 paragraph, and commit `871766d` whose only purpose is to explain the
+number), and a reader has to reconstruct it. One four-row table would make the round's
+most-asked question answerable at a glance. Clarity only.
 
 ### Minor record nits
 
 - PR #7's body says the after-figure is "1,299 DOM nodes, 122 MB heap, 69 KB of markup".
   My run: 1,214 CDP nodes, 115–135 MB heap, 60,593 bytes of markup. All in the same
   family; none matches exactly, and none is presented as a range.
-- `ITERATION-LOG.md:1162` repeats the 17 ms worst frame without the settle condition.
+- `ITERATION-LOG.md:1162` quotes the 17 ms worst frame as a bare number. It holds (I
+  measured 17 ms settled and 19 ms unsettled on that trace), but the figure is a single
+  best-case frame on a list that still costs ~193–197 ms on its first scroll after mount.
+  Naming both would be more informative than either alone.
 - Iteration 19's trace says the probe "could not see any run because a trace lacking
   `totals` … crashed the whole viewer on load; removed that run from `/tmp/arenadata/runs`
   to unblock measurement". That is an **undisclosed modification of the measurement data
