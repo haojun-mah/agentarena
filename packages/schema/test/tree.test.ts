@@ -7,6 +7,7 @@ import {
   computeTotals,
   flattenForest,
   refreshTrace,
+  spanExtent,
   subtreeOf,
   validateSpans,
 } from "../src/tree.js";
@@ -356,3 +357,59 @@ describe("deep traces", () => {
     expect(cycle?.severity).toBe("error");
   });
 });
+
+describe("spanExtent", () => {
+  /**
+   * The timeline's horizontal axis used to be `Math.min(...starts)` over every
+   * span. A spread argument list is bounded by the engine stack, so a trace of
+   * ~130k spans threw `RangeError: Maximum call stack size exceeded` before the
+   * timeline could draw. The server's 32 MiB body cap admits ~140k spans and the
+   * session loader has no cap, so this was reachable through the repo's own
+   * ingest, on the default view for large traces.
+   */
+  const big = (n: number): Span[] =>
+    Array.from({ length: n }, (_, i) => span({ id: `s${i}`, start: i, end: i + 1 }));
+
+  it("measures a span list larger than the spread-argument ceiling", () => {
+    // 140k is past the ~125-130k where `Math.min(...starts)` throws on this V8,
+    // and is the size the audit actually POSTed to a server built from this repo.
+    const extent = spanExtent(big(140_000), 0);
+    expect(extent).toEqual({ min: 0, max: 140_000 });
+  });
+
+  it("does the job the spread it replaced could not finish", () => {
+    // The defect itself, encoded: on this engine `Math.min(...starts)` over a
+    // 140k-span list throws, which is why the timeline never drew. If a runtime
+    // is generous enough to spread it, the demonstration is skipped rather than
+    // asserted, so the test states the bug without pinning a V8 stack limit.
+    const starts = big(140_000).map((s) => s.start);
+    let spreadThrows = false;
+    try {
+      Math.min(...starts);
+    } catch (error) {
+      spreadThrows = error instanceof RangeError;
+    }
+    if (spreadThrows) {
+      expect(() => Math.min(...starts)).toThrow(RangeError);
+    }
+    expect(spanExtent(big(140_000), 0)!.max).toBe(140_000);
+  });
+
+  it("agrees with Math.min/Math.max wherever those can still be used", () => {
+    const small = [span({ id: "x", start: 5 }), span({ id: "y", start: 2 }), span({ id: "z", start: 9 })];
+    const extent = spanExtent(small, 0)!;
+    expect(extent.min).toBe(Math.min(...small.map((s) => s.start)));
+    expect(extent.max).toBe(Math.max(...small.map((s) => (s.end === null ? 0 : s.end))));
+  });
+
+  it("measures an open span to the passed open end, not to its null", () => {
+    // A running span has end === null; folding that to 0 would collapse the axis.
+    const spans = [span({ id: "a", start: 10, end: null, status: "running" }), span({ id: "b", start: 20, end: 30 })];
+    expect(spanExtent(spans, 99)).toEqual({ min: 10, max: 99 });
+  });
+
+  it("returns null for no spans, so the caller keeps its own origin", () => {
+    expect(spanExtent([], 0)).toBeNull();
+  });
+});
+

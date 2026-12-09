@@ -75,6 +75,34 @@ export function flattenForest(forest: readonly SpanNode[]): SpanNode[] {
   return out;
 }
 
+/**
+ * The `[earliest start, latest end]` extent of a span list, or `null` if empty.
+ *
+ * This is the timeline's horizontal axis, and it has to be a loop rather than
+ * `Math.min(...starts)`: a spread argument list is capped by the engine's stack,
+ * so a trace of ~130k spans threw `RangeError: Maximum call stack size exceeded`
+ * before the timeline could draw — and the timeline is the default view above
+ * `LARGE_TRACE_SPANS`, with no error boundary to catch it. The server admits far
+ * more than that: `MAX_BODY_BYTES` is 32 MiB, and a span is a few hundred bytes.
+ *
+ * Open spans (`end === null`) are measured to `openEnd`, so a still-running span
+ * does not collapse the axis back to the last closed one.
+ */
+export function spanExtent(
+  spans: readonly Span[],
+  openEnd: number,
+): { min: number; max: number } | null {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const span of spans) {
+    if (span.start < min) min = span.start;
+    const end = span.end === null ? openEnd : span.end;
+    if (end > max) max = end;
+  }
+  if (!Number.isFinite(min)) return null;
+  return { min, max };
+}
+
 export interface TimelineRow {
   span: Span;
   depth: number;
