@@ -459,15 +459,37 @@ pre,
 /* --- timeline --- */
 .timeline {
   height: 100%;
-  overflow: auto;
-  padding: 8px 0 40px;
+  /* The scroll container moved inside: the axis is a sibling above it, so the
+     axis stays put while rows scroll under it instead of scrolling away. */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.timeline-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-bottom: 40px;
+}
+
+/* Full-height spacer whose height is the whole list; rows are positioned inside it. */
+.timeline-spacer {
+  position: relative;
 }
 
 .timeline-row {
+  /* Absolute because vertical position comes from the windowing math, and
+     stretched to the full width because a shrink-to-fit absolutely positioned
+     grid collapses its `minmax(0, 1fr)` track to zero — which silently hid
+     every bar in the timeline. */
+  position: absolute;
+  left: 0;
+  right: 0;
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
   align-items: center;
-  height: 24px;
   cursor: pointer;
   border-left: 2px solid transparent;
 }
@@ -539,6 +561,7 @@ pre,
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
   height: 22px;
+  flex: none;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   margin-bottom: 4px;
