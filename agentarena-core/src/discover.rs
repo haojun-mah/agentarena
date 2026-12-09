@@ -9,11 +9,14 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
+
 use crate::adapt::{adapt_session, parse_session_text, AdapterOptions};
 use crate::model::Trace;
 
 /// One row of `/api/sessions`: a session file on disk, stat-ed but not parsed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionFileInfo {
     /// Absolute path to the `.jsonl` file.
     pub file: String,

@@ -197,6 +197,32 @@ impl Session {
         Ok(s)
     }
 
+    /// An empty session at `path`.
+    ///
+    /// Tests and synthetic traces need a `Session` without a file, and a struct
+    /// literal is not possible from outside the module because the line buffer
+    /// is private — which is deliberate: `offset`/`pending` are the incremental
+    /// parser's invariant, not something a caller should assemble by hand.
+    pub fn empty(path: PathBuf) -> Self {
+        let file_name = Self::file_name_of(&path);
+        Session {
+            path,
+            id: file_name.trim_end_matches(".jsonl").to_string(),
+            cwd: String::new(),
+            file_name,
+            version: None,
+            entries: Vec::new(),
+            by_id: HashMap::new(),
+            totals: Totals::default(),
+            offset: 0,
+            pending: Vec::new(),
+            mtime: SystemTime::UNIX_EPOCH,
+            bad_lines: 0,
+            lines: 0,
+            model: None,
+        }
+    }
+
     pub fn reset(&mut self) {
         self.entries.clear();
         self.by_id.clear();
