@@ -1174,6 +1174,17 @@ collection and reported no test name at all). Current: 192 passed / 0 failed acr
 packages (schema 57, arena 34, pi-trace 33, viewer 27, server 41), build and typecheck
 clean, gate exit 0.
 
+**Why the baseline arm says 186 when the branch it was cut from has 187.** Five of the six
+tests are new and one is a rewrite: the pre-existing
+`draws one row per span, nested spans in depth-first order` asserted exactly the behaviour
+this iteration removes, so it became `draws the rows in depth-first order, and says how
+tall the undrawn rest is`, which fails on the baseline arm and is counted among the six. The
+arm total is therefore 192 (187 − 1 renamed + 6 new), and the net gain on this iteration is
+five tests, not six. The 187 figure was re-measured on a clean worktree of `e4e1f30` with the
+packages built (schema 57, arena 34, pi-trace 33, viewer 22, server 41); an unbuilt worktree
+reports 183, because the viewer's timeline test cannot resolve `@agentarena/schema` and its
+whole file fails to collect.
+
 ## Iteration 20 — one malformed run file blanked the whole viewer
 
 **Stage that promoted it:** run `run_mxfuelve_538549f6bf69` (verdict pass, 3/3, 1.00) →
@@ -1238,7 +1249,14 @@ against over-reporting repairs, and excluded from `new_test_ids`.
 ## Round-3 summary (iterations 19–20)
 
 Two iterations, two promotions, brain v19 → v20, branch `agentarena/self-improve-3`, suite
-187 → 210 passed / 0 failed.
+187 → 210 passed / 0 failed (+23: iteration 19 adds 5 net after rewriting one obsolete test,
+iteration 20 adds 18 and declares 17 of them as witnesses).
+
+The round found the lead candidate exactly where the audit trail said it was, and one
+further defect of the same family underneath it: iteration 19 fixed how many rows the
+timeline draws, and the probe for it found that a trace missing `totals` never reached the
+timeline at all. No candidate was left for a reason that was not tried — the two honest
+leaves are recorded in the PR body, each with the attempt that produced it.
 
 ## Round-2 summary (iterations 11–18)
 
