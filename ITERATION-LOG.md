@@ -748,6 +748,20 @@ suite at all — a change to the harness, not only to the code.
   new ones; the other nine pin ordinary-case behaviour that already passed, so
   they are regression pins rather than duplicates of the failures.
 
+**Sequence, stated because it is visible in the evidence.** Evaluation v1 for
+this lesson (`lesson_mxfme9yj_095c1945e82e`) was sealed with the candidate arm's
+`tests.txt` at sha256 `93e02c16593a8e74` and `typecheck.txt` at
+`da64a1c55b91e603`. The files on disk now hash to `b5b537758a975e2f` and
+`e3b58fc4d90a6404` — the arms were re-run three minutes after the evaluation was
+recorded (submission 04:20:29, evaluation 04:20:39, arm files 04:23:44–46) and the
+output is not byte-identical even though every number in it is: both runs report
+`161 passed, 0 failed` (schema 47, viewer 18, pi-trace 33, arena 25, server 38),
+build 0, typecheck 0, gate 0. The re-run came after the viewer's `vitest`
+devDependency install, which changes vitest's own timing lines in the log, not the
+results. The evaluation record is immutable at v1 and was not rewritten; this
+paragraph is the disclosure the round-2 audit asked for (F1-R2), and the hashes
+above are the difference so a reader can check it rather than take it on trust.
+
 ## Iteration 15 — the model prompt travelled in argv, so a long research prompt could not run
 
 **Stage that promoted it:** run `run_mxfn3rio_acd0f2813dd9` (verdict pass, 3/3,
@@ -886,10 +900,15 @@ message so the operator knows what to fix.
 
 **A note on the tests.** A read-only directory restrains nobody under `root`, so
 the two tests that depend on a refused `unlink` are guarded with
-`it.skipIf(process.getuid?.() !== 0)`; `id -u` here is 1001, so they run in this
-suite and on CI's non-root runner, and a root container would skip them rather
-than fail for a reason unrelated to the fix. The third test is a plain `it`: it
-asserts the 404 that must not depend on permissions at all.
+
+    const needsPermissionChecks = process.getuid?.() !== 0;
+    it.skipIf(!needsPermissionChecks)("…")
+
+— skipped when the check cannot apply (running as root), run otherwise. `id -u`
+here is 1001, so they run in this suite and on CI's non-root runner, and a root
+container would skip them rather than fail for a reason unrelated to the fix. The
+third test is a plain `it`: it asserts the 404 that must not depend on
+permissions at all.
 
 **Sequence, stated because it is visible in the evidence.** The promotion above
 used evaluation v1 (16 cases, baseline 0.667 → candidate 1.000, current-arm tests
@@ -972,15 +991,146 @@ run caught (`5 failed | 47 passed`) before it could become the record.
   'undefined'`, from the error message quoting `node.config.limit` directly.
   Changing it to `node.config?.limit` produced the arm quoted above.
 
-## Round-2 summary (iterations 11–17)
+## Iteration 18 — the timeline could not open the traces it exists to read
 
-Seven further iterations, seven promotions, brain v11 → v17, on branch
+**Stage that promoted it:** run `run_mxfpxndi_ddd8431b5b65`, re-recorded as
+`run_mxfqn9xv_5923281c7d58` after the tests changed (verdict pass, 3/3, 1.00) →
+lesson `lesson_mxfpzosj_0e79edca5330` (curate: merge) → evaluate on case
+`timeline-axis-spread` plus all seventeen re-executed suite cases (0.67 → 1.00,
+no critical regression) → `promote --approve` → **brain v18**. Ablation valid on
+the same case set (stub 0.00 vs baseline 0.67, delta +0.667, no stub false
+positive).
+
+This iteration exists because the round-2 audit found the *reason* round 2 gave
+for leaving this defect was false. The defect itself is real; fixing it is how the
+false claim is removed.
+
+**Problem.** `apps/viewer/src/components/TimelineView.tsx` built its horizontal
+axis by spreading every span into `Math.min`/`Math.max`:
+
+    const starts = ordered.map((s) => s.start);
+    const ends = ordered.map((s) => (s.end === null ? trace.endedAt ?? Date.now() : s.end));
+    const min = starts.length ? Math.min(...starts) : trace.startedAt;
+    const max = ends.length ? Math.max(...ends) : min + 1;
+
+A spread argument list is bounded by the engine stack. Measured directly on this
+host's V8:
+
+    125,000 spans -> ok
+    130,000 spans -> RangeError: Maximum call stack size exceeded
+    140,000 spans -> RangeError: Maximum call stack size exceeded
+    200,000 spans -> RangeError: Maximum call stack size exceeded
+
+And through the real component, rendered with `react-dom/server` at 130,000 spans:
+`RangeError: Maximum call stack size exceeded` in 250 ms. Every reachability
+condition held:
+
+- `LARGE_TRACE_SPANS = 120` at `apps/viewer/src/lib/api.ts:158`, and
+  `defaultViewFor()` returns `"timeline"` for anything larger — the crashing view
+  is the **default** for big traces;
+- there is no error boundary anywhere in `apps/viewer/src`, so the throw takes the
+  whole app;
+- `MAX_BODY_BYTES = 32 * 1024 * 1024` at `packages/server/src/server.ts:41` admits
+  ~140,000 spans at a few hundred bytes each, and `loadSessionTrace`
+  (`packages/pi-trace/src/discover.ts:132`) has no cap at all.
+
+The audit demonstrated all of this against a server built from this branch: a
+140,000-span trace POSTed to `/api/spans/ingest` answered `201 Created`, `GET`
+served back all 140,000 spans, and the timeline threw. Round 2 had written that
+"a trace that large is not a case this repo has nor can produce" — that sentence
+was wrong, and it is corrected in place above rather than quietly deleted.
+
+**Change.** The measurement moved out of the view and into the schema package,
+beside the other tree algebra, as an exported helper:
+
+    export function spanExtent(
+      spans: readonly Span[],
+      openEnd: number,
+    ): { min: number; max: number } | null
+
+One loop, no spread: `end` is `openEnd` for an open span (so a still-running span
+does not collapse the axis to the last closed one) and `span.end` otherwise, `min`
+and `max` are updated by comparison, and an empty list returns `null` so the
+caller keeps its own origin. `TimelineView` now calls
+`spanExtent(ordered, trace.endedAt ?? Date.now())` and keeps its exact previous
+fallbacks (`trace.startedAt`, `min + 1`). Nothing else about the view changed —
+this is a substitution of how one scalar is computed, not a redesign.
+
+**Evidence.**
+- Baseline arm (schema and viewer source stashed, new tests present): `pnpm -r
+  --no-bail run test` exit 1 — 181 passed, 6 failed (`packages/schema` 5 failed |
+  52 passed of 57, `apps/viewer` 1 failed | 21 passed of 22, arena 34, pi-trace
+  33, server 41). Build 0, typecheck 0, gate 0, the gate reporting `baseline: 6
+  failing test(s), all declared new`.
+- Candidate arm: exit 0 — 187 passed, 0 failed (schema 57, viewer 22, arena 34,
+  pi-trace 33, server 41). Build 0, typecheck 0, gate 0.
+- Measured scores: baseline 0.667 (2/3), candidate 1.000 (3/3), computed by
+  `loopctl.py` from the arms' exit codes and output sha256s.
+- The re-executed suite grew to seventeen historical cases (all seventeen
+  promoted lessons, iterations 1–17), each still 0.67 → 1.00 against its own
+  baseline arm.
+- Nine new tests. Five in `packages/schema/test/tree.test.ts` under
+  `describe("spanExtent")`: the 140,000-span extent equals
+  `{min: 0, max: 140_000}`; the same case demonstrates the spread it replaced
+  throwing `RangeError` (asserted only where the engine still throws, so the test
+  states the bug without pinning one V8's stack limit); agreement with
+  `Math.min`/`Math.max` on inputs where those still work; an open span measured to
+  the passed `openEnd`; and `null` for an empty list. Four in the new
+  `apps/viewer/test/timeline.test.tsx` render the real component through
+  `react-dom/server` at 1,500 spans: that it computes its axis by **calling**
+  `spanExtent` (a `vi.mock` spy over the schema package), one row per span in
+  depth-first order, an open span not collapsing the axis, and the empty state.
+- Six of the nine failed on the unmodified tree. The viewer spy is the witness
+  that the wiring is real: on the stashed tree it fails with `expected "vi.fn()"
+  to be called 1 times, but got 0 times`, which is exactly the pre-fix shape — the
+  component built its axis with `Math.min(...starts)` and never called a helper at
+  all. The other three pin behaviour that already worked (row count, open spans,
+  empty state), so the fix cannot quietly change ordinary rendering.
+- End-to-end, after the fix: the 140,000-span trace that used to throw now renders
+  in 18.2 s producing 143 MB of HTML with a 1.87 GB peak RSS. That is correct but
+  unvirtualized, and it is the honest next candidate for this view rather than a
+  claim that the timeline is fast.
+
+**Why the viewer test renders 1,500 spans and not 130,000.** The first version of
+`apps/viewer/test/timeline.test.tsx` did render 130,000 rows, and it was the
+auditor's own reproduction. It cost 18.2 s and 1.87 GB resident, and when the
+whole suite ran with five packages in parallel on this 7 GB host, one run OOM-killed
+both viewer tests and a streamed 130k render was `SIGKILL`ed outright. A test that
+needs 1.9 GB to pass is a hazard in the suite that gates every promotion, so the
+large-input proof moved to `packages/schema/test/tree.test.ts`, where the same
+140,000 spans cost one array and 190 MB of test process, and the component test
+shrank to the size that still proves the wiring. Both sizes are measured; neither
+number is estimated.
+
+**Sequence, stated because it is visible in the evidence.** Evaluation v1 for
+`lesson_mxfpzosj_0e79edca5330` was sealed while the viewer test still rendered
+130,000 spans, when the candidate arm reported 185 passed. The test was then
+reduced to 1,500 spans and made an actual witness (the `spanExtent` spy), and both
+arms were re-run on the final tree: baseline 181 passed / 6 failed, candidate 187
+passed / 0 failed — the arm numbers quoted above. The lesson had already been
+accepted, and an accepted lesson cannot be re-evaluated, so **evaluation v1 is
+immutable and still describes the 130,000-span version of the test**; the verdict
+it records (baseline 0.667 → candidate 1.000, no critical regression) is the same
+verdict the final arms produce. This paragraph is the same disclosure iterations
+14 and 16 carry, for the same reason.
+
+**A note on the score's persistence.** The `no-regression` gate was extended in
+this same batch (see the round-2 limits section) to compare test counts as well as
+failing names. All fourteen gate outputs recorded in iterations 11–18 re-run
+byte-identically under the extended check, so this iteration's verdict and every
+earlier sealed hash still verify.
+
+## Round-2 summary (iterations 11–18)
+
+Eight further iterations, eight promotions, brain v11 → v18, on branch
 `agentarena/self-improve-2` off the audited round-1 head `5b78548`. Three
 defects were in the two halves of the graph contract — the schema that validates
-a graph and the runner that executes it — one was in the viewer's number
-formatting, a package the suite had never touched, one was in the driver layer
-that shells out to the model, one was in the server's run store, and one was in
-the reading of human-authored config by the schema and the runner.
+a graph and the runner that executes it — two were in the viewer (its number
+formatting, in a package the suite had never touched, and its timeline axis, which
+the round-2 audit proved reachable after this record had wrongly said it was not),
+one was in the driver layer that shells out to the model, one was in the server's
+run store, and one was in the reading of human-authored config by the schema and
+the runner.
 
 | # | Defect | Where | Tests before → after |
 | --- | --- | --- | --- |
@@ -990,12 +1140,13 @@ the reading of human-authored config by the schema and the runner.
 | 14 | formatters picked a unit from the raw value then rounded inside it (`60.0s`, `1m 60s`, `1000k`, `1024.0 KB`, `+-1500ms`); the viewer had no tests at all | `apps/viewer/src/lib/format.ts`, `apps/viewer/package.json` | 152 → 161 |
 | 15 | the model prompt was one argv entry, so a prompt past 128 KiB threw `spawn E2BIG`; start failures reported a bare `spawn … ENOENT` | `packages/arena/src/drivers.ts` | 162 → 166 |
 | 16 | a delete that failed (read-only `runs/`) answered `404 run_not_found` while GET still served the file | `packages/server/src/server.ts` | 167 → 169 |
-| 17 | a node limit of `-1` collected 9 of 10 results and `"abc"` collected none, both reporting no error | `packages/schema/src/arena.ts`, `packages/arena/src/runner.ts` | 171 → 178 |
+| 17 | a node limit of `-1` collected 9 of 10 results (`slice(0, -1)`: one short) and `"abc"` collected none of 10, both reporting no error | `packages/schema/src/arena.ts`, `packages/arena/src/runner.ts` | 171 → 178 |
+| 18 | `TimelineView` spread every span into `Math.min`/`Math.max` and threw `RangeError` at ~130k spans — the default view for large traces, with no error boundary, on traces the server's 32 MiB cap admits | `apps/viewer/src/components/TimelineView.tsx`, `packages/schema/src/tree.ts` | 181 → 187 |
 
 Each row's before-figure is its own baseline arm's passed total (source stashed,
 that iteration's new tests present and failing) and its after-figure is its own
 candidate arm's, both readable in `.self-improve/work/iter<N>/`. The before-figure
-climbs across the rows (123, 130, 136, 152, 162, 167, 171) simply because the suite kept
+climbs across the rows (123, 130, 136, 152, 162, 167, 171, 181) simply because the suite kept
 growing as each earlier iteration's tests landed; each pair is a real
 baseline/candidate arm on the same tree. There are no hardcoded scores anywhere
 in this record: baseline 0.667 and candidate 1.000 are what `loopctl.py`
@@ -1004,7 +1155,26 @@ computed from the recorded exit codes and output sha256s.
 Honest limits of round 2. The candidate arm's "before" counts come from a suite
 that grew during the round, so the rows are not a single continuous measurement;
 each is a paired baseline/candidate arm, which is what the promotion policy
-judges. Iteration 14 needed a new devDependency (`vitest` in `apps/viewer`), the
+judges. The `no-regression` gate originally compared only the *names* of failing
+tests, so a test that stopped existing — deleted, renamed or skipped — was
+invisible to it: absent from both arms, the diff is clean. The round-2 audit
+demonstrated that by rewriting a recorded arm to drop one passing test and lower
+its total, which still reported `NO REGRESSION`. `loopctl.py` now also requires
+that the candidate arm ran at least as many tests as its baseline arm and that
+every test declared new and failing on the baseline arm passes on the candidate
+arm; with that in place the same rewrite reports `184 test(s) ran here against 185
+in the baseline arm` and exits 1. The check was added so that it only speaks when
+it disagrees, which is why all fourteen recorded gate outputs from iterations
+11–18 re-run byte-identically and the sealed hashes above still verify.
+Residual limit: a count cannot tell a *substituted* test from a real one, only a
+missing one. Note that `.self-improve/` — the harness including `loopctl.py` — is
+gitignored as local evidence, so the gate fix ships in this workspace's harness
+rather than in the pushed branch; this paragraph is the durable record of it, and
+the tamper/re-run demonstration above is what backs the claim.
+
+Round-2 final state: `pnpm -r run test` 187 passed / 0 failed across five packages
+(schema 57, viewer 22, arena 34, pi-trace 33, server 41); `pnpm -r --filter
+'./packages/**' run build` and `pnpm -r run typecheck` clean. Iteration 14 needed a new devDependency (`vitest` in `apps/viewer`), the
 only such change in either round — `pnpm-lock.yaml` grew by 33 lines for it. The
 loop's own scoring is still caller-computed evidence: the CLI verifies the shape
 and hashes of what is submitted, not that the generator's reasoning was sound,
@@ -1018,12 +1188,21 @@ path that must not depend on permissions at all. Iteration 16's promotion rests 
 evaluation v1, recorded before that guard was added; both arms were re-run after
 it with identical numbers, and the immutable v1 record was left as it stands.
 
-Two defects found and deliberately left: running `cat` as the model command still
-reports `cat failed: error: unexpected argument '-p' found` (which describes the
-symptom rather than "that is not pi"), and `TimelineView` spreads every span start
-and end into `Math.min`/`Math.max`, which throws `RangeError: Maximum call stack
-size exceeded` at roughly 125k spans — real, but a trace that large is not a case
-this repo has nor can produce, so it was not promoted as an iteration.
+The `-1` figures in this record are measured on two different search sets and both
+are right: `slice(0, -1)` drops exactly the last element, so a 10-result set
+collects 9 and the 5-result set used in the runner tests collects 4. Anywhere this
+record says "9 of 10" it means the ten-result probe, and "4 of 5" means the
+five-result run under test.
+
+**One defect found in round 2 and left, then fixed as iteration 18.** Running
+`cat` as the model command still reports `cat failed: error: unexpected argument
+'-p' found`, which describes the symptom rather than saying "that is not pi"; it
+stays an open defect. `TimelineView` spreading every span start and end into
+`Math.min`/`Math.max` was **not** left for the reason written here when round 2
+closed ("not a case this repo has nor can produce") — that justification was
+false, as the round-2 audit showed by POSTing a 140,000-span trace to a server
+built from this repo (201 Created), reading it back through `GET`, and
+reproducing the `RangeError` in the component. It is fixed in iteration 18 below.
 
 ## Summary (round 1, iterations 1–10)
 
