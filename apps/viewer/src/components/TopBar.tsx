@@ -61,7 +61,7 @@ export function TopBar({ trace }: { trace: Trace | null }) {
       <div className="topbar-sep" />
 
       <div className="segmented">
-        {(["graph", "timeline", "tree"] as const).map((candidate) => (
+        {(["graph", "timeline", "tree", "turns"] as const).map((candidate) => (
           <button
             key={candidate}
             className={view === candidate ? "active" : ""}
