@@ -406,3 +406,95 @@ describe("a graph whose nodes form a next-edge cycle", () => {
     expect(ran).toContain("b");
   });
 });
+
+describe("nested loops", () => {
+  // `loopBody` is documented as "everything downstream of it that is not the
+  // output", and the runner claims a body node runs once per round of the loop
+  // that owns it. With a loop inside a loop both claims could not hold: every
+  // node below either loop was claimed by the outer one, the inner loop was
+  // treated as an ordinary body node, and its own rounds were never run. A graph
+  // saying 2 x 3 = 6 passes over `s` executed two.
+  function nestedSpec(): { spec: ReturnType<typeof defaultResearchSpec>; searches: { n: number } } {
+    const base = defaultResearchSpec(0);
+    const nodes: SpecNode[] = [
+      { id: "in", kind: "input", title: "in" },
+      { id: "outer", kind: "loop", title: "outer", maxRounds: 2 },
+      { id: "inner", kind: "loop", title: "inner", maxRounds: 3 },
+      { id: "s", kind: "search", title: "s", config: { limit: 1 } },
+      { id: "out", kind: "output", title: "out", prompt: "answer {{findings}}" },
+    ];
+    const edges = [
+      { id: "e1", source: "in", target: "outer" },
+      { id: "e2", source: "outer", target: "inner" },
+      { id: "e3", source: "inner", target: "s" },
+      { id: "e4", source: "s", target: "inner", kind: "feedback" as const },
+      { id: "e5", source: "outer", target: "out" },
+    ];
+    return { spec: { ...base, id: "nested", name: "nested", nodes, edges }, searches: { n: 0 } };
+  }
+
+  it("runs an inner loop's rounds once per outer round", async () => {
+    const { spec, searches } = nestedSpec();
+    const sink = memorySink();
+    const result = await runSpec({
+      spec,
+      goal: "g",
+      drivers: fakeDrivers({
+        search: {
+          id: "counting",
+          async search() {
+            searches.n += 1;
+            return FOUND;
+          },
+        },
+      }),
+      sink,
+      traceId: "t-nested",
+    });
+    // 2 outer rounds x 3 inner rounds x 1 search node. `nodesRun` also counts
+    // the input and output nodes, which run once each.
+    expect(searches.n).toBe(6);
+    expect(result.errors).toEqual([]);
+    expect(result.nodesRun).toBe(8);
+  });
+
+  it("nests the inner loop's spans inside the outer loop's round spans", async () => {
+    const { spec } = nestedSpec();
+    const sink = memorySink();
+    await runSpec({ spec, goal: "g", drivers: fakeDrivers(), sink, traceId: "t-nested-tree" });
+    const byId = new Map(sink.spans.map((s) => [s.id, s]));
+    const loops = sink.spans.filter((s) => s.kind === "loop");
+    // The outer loop's span appears once; the inner loop's appears once per
+    // outer round, which is the whole point of nesting.
+    expect(loops.filter((s) => s.name === "outer")).toHaveLength(1);
+    expect(loops.filter((s) => s.name === "inner")).toHaveLength(2);
+    const outer = loops.find((s) => s.name === "outer");
+    expect(outer?.attributes?.roundsCompleted).toBe(2);
+    for (const inner of loops.filter((s) => s.name === "inner")) {
+      expect(inner.attributes?.roundsCompleted).toBe(3);
+      // Its highest ancestor below the root must be an outer round span: that is
+      // the difference between a nested loop and one that ran as a body node.
+      const chain: string[] = [];
+      let cursor = inner.parentId;
+      while (cursor) {
+        chain.push(cursor);
+        cursor = byId.get(cursor)?.parentId ?? null;
+      }
+      const outerRound = chain.map((id) => byId.get(id)).find((s) => s?.name.startsWith("round ") && s.parentId === outer?.id);
+      expect(outerRound).toBeDefined();
+    }
+    // Round spans: 2 for the outer loop, 3 under each of its two inner loops.
+    expect(sink.spans.filter((s) => s.name.startsWith("round "))).toHaveLength(2 + 6);
+  });
+
+  it("refuses to run a graph that declares more passes than the cap", async () => {
+    const { spec } = nestedSpec();
+    const tooBig = {
+      ...spec,
+      nodes: spec.nodes.map((n) => (n.id === "inner" ? { ...n, maxRounds: 40 } : n)),
+    };
+    await expect(
+      runSpec({ spec: tooBig, goal: "g", drivers: fakeDrivers(), sink: memorySink(), traceId: "t-cap" }),
+    ).rejects.toThrow(/-pass limit for one run/);
+  });
+});

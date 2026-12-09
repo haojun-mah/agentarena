@@ -610,6 +610,86 @@ anything, so a failed run leaves no half-trace behind.
   `packages/arena/test/runner.test.ts` — the first two files of the round to be
   targeted together, because the defect spans validation *and* execution.
 
+## Iteration 13 — a nested loop ran less than the graph it drew, and `maxRounds` past 12 was silently clamped
+
+**Stage that promoted it:** run `run_mxfm27s6_5d81c35b5c7a` (pass, 3/3, 1.00) →
+lesson `lesson_mxfm2hcw_024d53f63546` (curate: merge) → evaluate on case
+`loop-passes` plus all twelve re-executed suite cases (0.67 → 1.00, no critical
+regression) → `promote --approve` → **brain v13**. Ablation valid on the same
+case set (stub 0.00 vs baseline 0.67).
+
+**Problem.** `packages/arena/src/runner.ts` described a loop's body as "the set
+of nodes reachable from it without passing through another loop", which promises
+that a loop inside a loop is a loop. It was not. `loopBody` walked every node
+reachable from a loop over `next` edges, stopping only at the output, and the
+top-level loop branch ran that body `maxRounds` times; `runNode` has no case for
+`kind: "loop"`, so a nested loop went through as an ordinary node, its
+`maxRounds` was never read, and its rounds never ran. Probed with
+`in→outer(2)→inner(3)→search`, `search→inner` as the feedback edge closing the
+inner loop, and `outer→out`:
+
+    validateSpec(graph) -> []
+    searches executed   -> 2          (the graph implies 2 × 3 = 6)
+    loop spans          -> outer(maxRounds=2, roundsCompleted=2),
+                           inner(maxRounds=undefined), inner(maxRounds=undefined)
+    round spans         -> round 1, round 2   (both the outer loop's)
+
+The same defect in a second form: rounds were capped with a private
+`const HARD_ROUND_LIMIT = 12` applied as
+`Math.min(node.maxRounds ?? 1, HARD_ROUND_LIMIT)`, and the *clamped* value was
+then written into the loop span's `maxRounds` attribute. A graph declaring 40
+rounds ran 12, reported 12, and the trace looked like its author had asked for
+twelve rounds and got exactly that:
+
+    rounds executed -> 12
+    result.rounds   -> 12
+    errors          -> []
+
+The runner had a notion of loop cost that it never computed and never reported,
+so it did less work than the graph described while every signal said the run was
+clean.
+
+**Change.** The ceiling moved to `@agentarena/schema` as `MAX_LOOP_PASSES = 12`,
+beside a new exported `loopPasses(spec)` returning the most times any node inside
+a loop runs in one execution: the `maxRounds` product along that loop's nesting
+chain. Ownership is walked over `next` edges only, because a `feedback` edge
+closes a loop rather than nesting one, and descent stops at the first loop on each
+path because that loop owns everything below it. `validateSpec` reports two new
+errors, both naming the nodes involved:
+
+- `Loop "inner" would run 24 passes over its body (2 (outer) × 12 (inner)), over
+  the 12-pass limit for one run. Lower maxRounds, or move part of the work
+  outside the loop.`
+- `Loop "inner" is nested inside itself (inner -> inner); a loop cannot be its
+  own body.`
+
+so the composer can refuse a graph while it is still being drawn instead of the
+runner quietly doing less. The runner now executes loops recursively through a
+new `runLoop`: a nested loop is called once per outer round, gets real `round N`
+spans under the outer round's span, records `roundsCompleted` as its own round
+count rather than the enclosing run's, and refuses `maxRounds > MAX_LOOP_PASSES`
+with an error instead of truncating it. Flat loops, `nodesRun`, `rounds`, span
+shape and ordering for the default research spec are unchanged.
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): `pnpm -r --no-bail run test`
+  exit 1 — 136 passed, 7 failed, all seven declared new. Build 0, typecheck 0,
+  gate 0 (the gate parses the failing ids and matches them against the declared
+  set, so "all declared new" is checked, not asserted).
+- Candidate arm: exit 0 — 143 passed, 0 failed (schema 47, arena 25, pi-trace 33,
+  server 38). Build 0, typecheck 0, gate 0.
+- Measured scores from the arms' own witnesses: baseline 0.667 (2/3), candidate
+  1.000 (3/3) — computed by `loopctl.py`, never written by hand.
+- The re-executed suite grew to twelve historical cases (all ten round-1 lessons,
+  iteration 11's deep-trace case and iteration 12's cycle case), every one still
+  0.67 → 1.00 against its own baseline arm.
+- Four tests in `describe("loop passes")` in `packages/schema/test/arena.test.ts`
+  and three in `describe("nested loops")` in
+  `packages/arena/test/runner.test.ts`. One further test written for this
+  iteration — "accepts a graph that stays inside the cap" — passed on the
+  unmodified tree as well; it was removed from the declared set rather than
+  counted, because a test that never fails proves nothing about the fix.
+
 ## Summary
 
 Ten iterations, ten promotions, one branch. Brain accumulated v1 → v10 with every

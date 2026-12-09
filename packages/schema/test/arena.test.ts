@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_LOOP_PASSES,
   defaultResearchSpec,
   executionOrder,
+  loopPasses,
   validateSpec,
   type ArenaSpec,
   type SpecNode,
@@ -200,5 +202,63 @@ describe("next-edge cycles", () => {
     );
     const cycles = validateSpec(two).filter((i) => i.message.includes("cycle"));
     expect(cycles).toHaveLength(2);
+  });
+});
+
+describe("loop passes", () => {
+  // A loop's cost is `maxRounds` multiplied by every loop around it: two outer
+  // rounds of a three-round inner loop is six passes over the inner body. The
+  // runner capped a run at twelve passes and silently clamped to that number, so
+  // a graph declaring 40 rounds ran 12 and said nothing, and a nested loop did
+  // not multiply at all (its body ran once per outer round, flat).
+  const loop = (id: string, maxRounds: number): SpecNode => node(id, "loop", { maxRounds });
+  const nested = (outer: number, inner: number): ArenaSpec =>
+    spec(
+      [
+        node("in", "input"),
+        loop("outer", outer),
+        loop("inner", inner),
+        node("s", "search", { config: { limit: 1 } }),
+        node("out", "output", { prompt: "x" }),
+      ],
+      [
+        { id: "e1", source: "in", target: "outer" },
+        { id: "e2", source: "outer", target: "inner" },
+        { id: "e3", source: "inner", target: "s" },
+        { id: "e4", source: "s", target: "inner", kind: "feedback" },
+        { id: "e5", source: "outer", target: "out" },
+      ],
+    );
+
+  it("multiplies a nested loop's rounds by every loop around it", () => {
+    expect(loopPasses(nested(2, 3))).toBe(6);
+    expect(loopPasses(nested(2, 1))).toBe(2);
+    expect(loopPasses(nested(3, 4))).toBe(12);
+  });
+
+  it("reports the passes of a single loop as its own rounds", () => {
+    expect(loopPasses(defaultResearchSpec(0))).toBe(2);
+  });
+
+  it("accepts a graph that stays inside the cap", () => {
+    expect(validateSpec(nested(3, 4)).filter((i) => i.severity === "error")).toEqual([]);
+  });
+
+  it("rejects nested rounds that multiply past the cap, naming the chain", () => {
+    const issue = validateSpec(nested(2, 12)).find((i) => i.message.includes("24"));
+    expect(issue?.severity).toBe("error");
+    // The report must show the multiplication, not just the total: the fix is in
+    // one of the two numbers and the user has to know which loops are involved.
+    expect(issue?.message).toContain("2 (outer) × 12 (inner)");
+    expect(issue?.message).toContain(String(MAX_LOOP_PASSES));
+    expect(issue?.nodeId).toBe("inner");
+  });
+
+  it("rejects a single loop that declares more rounds than a run may take", () => {
+    // This is the silent clamp: maxRounds 40 used to run 12 with no error.
+    const issue = validateSpec(nested(1, 40)).find((i) => i.message.includes("40"));
+    expect(issue?.severity).toBe("error");
+    expect(issue?.message).toContain(String(MAX_LOOP_PASSES));
+    expect(issue?.nodeId).toBe("inner");
   });
 });

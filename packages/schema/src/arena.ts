@@ -13,6 +13,16 @@
  * which is the one control-flow primitive a research loop actually needs.
  */
 
+/**
+ * Most passes over one loop body a single run may make, nesting included.
+ *
+ * The runner always had this ceiling (it was a private HARD_ROUND_LIMIT) but
+ * applied it by clamping `maxRounds` without telling anyone, so a graph asking
+ * for 40 rounds ran 12. It lives next to the validation now so the composer can
+ * refuse the graph before it runs instead of quietly doing less.
+ */
+export const MAX_LOOP_PASSES = 12;
+
 /** What a node DOES. Each kind maps to one driver implementation. */
 export type SpecNodeKind =
   | "input" // seed the run with a question/context
@@ -169,7 +179,145 @@ export function validateSpec(spec: ArenaSpec): SpecIssue[] {
     }
   }
 
+  // Cost, before it is spent. A loop's work is its `maxRounds` multiplied by
+  // every loop around it, and the runner used to apply its ceiling by silently
+  // clamping `maxRounds` — a graph declaring 40 rounds ran 12 and reported
+  // nothing — while nesting was not modelled at all: a loop inside a loop had its
+  // body claimed by the outer one and its own rounds never ran. Both are errors
+  // the composer can show while the graph is still being drawn.
+  for (const loop of spec.nodes) {
+    if (loop.kind !== "loop") continue;
+    const chain = loopChain(spec, loop.id);
+    if (new Set(chain).size !== chain.length) {
+      issues.push({
+        severity: "error",
+        message: `Loop "${loop.title}" is nested inside itself (${chain.join(" -> ")}); a loop cannot be its own body.`,
+        nodeId: loop.id,
+      });
+      continue;
+    }
+    const passes = passesFor(spec, chain);
+    if (passes > MAX_LOOP_PASSES) {
+      const names = new Map(spec.nodes.map((n) => [n.id, n.title]));
+      const product = chain.map((id) => `${roundsOf(spec, id)} (${names.get(id)})`).join(" × ");
+      issues.push({
+        severity: "error",
+        message:
+          `Loop "${loop.title}" would run ${passes} passes over its body` +
+          (chain.length > 1 ? ` (${product})` : "") +
+          `, over the ${MAX_LOOP_PASSES}-pass limit for one run. ` +
+          "Lower maxRounds, or move part of the work outside the loop.",
+        nodeId: loop.id,
+      });
+    }
+  }
+
   return issues;
+}
+
+/**
+ * The most times any single node inside a loop runs in one execution.
+ *
+ * That is the graph's cost, and the number the composer shows before a run burns
+ * tokens: a node inside a two-round loop inside a three-round loop runs six
+ * times. Exported so the composer and the runner cannot drift apart on it.
+ */
+export function loopPasses(spec: ArenaSpec): number {
+  let max = 1;
+  for (const loop of spec.nodes) {
+    if (loop.kind !== "loop") continue;
+    max = Math.max(max, passesFor(spec, loopChain(spec, loop.id)));
+  }
+  return max;
+}
+
+/**
+ * The loops that run `loopId`, outermost first and `loopId` last.
+ *
+ * Ownership follows `next` edges only: a `feedback` edge closes a loop, it does
+ * not put its target inside another body. Descent stops at the first loop on each
+ * path, because that loop owns everything below it. When two loops can both
+ * reach a third, the shorter path wins so the answer is stable rather than
+ * dependent on edge order.
+ */
+function loopChain(spec: ArenaSpec, loopId: string): string[] {
+  const nearest = new Map<string, string>();
+  for (const parent of spec.nodes) {
+    if (parent.kind !== "loop" || parent.id === loopId) continue;
+    for (const child of ownedLoops(spec, parent.id)) {
+      const existing = nearest.get(child);
+      // Prefer the nearest owner; on a tie keep the first by node order.
+      if (existing === undefined || distance(spec, parent.id, child) < distance(spec, existing, child)) {
+        nearest.set(child, parent.id);
+      }
+    }
+  }
+  const chain = [loopId];
+  const guard = new Set<string>([loopId]);
+  let cursor = loopId;
+  for (;;) {
+    const parent = nearest.get(cursor);
+    if (parent === undefined || guard.has(parent)) {
+      if (parent !== undefined) chain.unshift(parent); // self-nesting, reported by the caller
+      break;
+    }
+    guard.add(parent);
+    chain.unshift(parent);
+    cursor = parent;
+  }
+  return chain;
+}
+
+/** Loops reachable from `loopId` over `next` edges without passing through another loop. */
+function ownedLoops(spec: ArenaSpec, loopId: string): Set<string> {
+  return new Set(loopTargets(spec, loopId).loops);
+}
+
+/**
+ * Walk `next` edges from `loopId`, stopping the descent at each loop reached.
+ * Returns the loops found and the distance (in edges) to each.
+ */
+function loopTargets(spec: ArenaSpec, loopId: string): { loops: string[]; distance: Map<string, number> } {
+  const forward = new Map<string, string[]>();
+  for (const edge of spec.edges) {
+    if (edge.kind === "feedback") continue;
+    forward.set(edge.source, [...(forward.get(edge.source) ?? []), edge.target]);
+  }
+  const byId = new Map(spec.nodes.map((n) => [n.id, n]));
+  const distance = new Map<string, number>();
+  const loops: string[] = [];
+  const seen = new Set<string>([loopId]);
+  const queue: Array<[string, number]> = (forward.get(loopId) ?? []).map((id) => [id, 1] as [string, number]);
+  while (queue.length > 0) {
+    const [id, depth] = queue.shift()!;
+    if (seen.has(id)) continue;
+    const node = byId.get(id);
+    if (!node) continue;
+    if (node.kind === "loop") {
+      seen.add(id);
+      loops.push(id);
+      distance.set(id, depth);
+      continue; // this loop owns everything below it
+    }
+    seen.add(id);
+    for (const next of forward.get(id) ?? []) queue.push([next, depth + 1]);
+  }
+  return { loops, distance };
+}
+
+function distance(spec: ArenaSpec, from: string, to: string): number {
+  const { distance: dist } = loopTargets(spec, from);
+  return dist.get(to) ?? Number.MAX_SAFE_INTEGER;
+}
+
+function roundsOf(spec: ArenaSpec, loopId: string): number {
+  return Math.max(1, spec.nodes.find((n) => n.id === loopId)?.maxRounds ?? 1);
+}
+
+function passesFor(spec: ArenaSpec, chain: readonly string[]): number {
+  let passes = 1;
+  for (const id of chain) passes *= roundsOf(spec, id);
+  return passes;
 }
 
 /**
