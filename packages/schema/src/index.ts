@@ -7,6 +7,7 @@ export {
   defaultResearchSpec,
   executionOrder,
   loopPasses,
+  nodeLimit,
   nextEdgeCycles,
   validateSpec,
 } from "./arena.js";

@@ -498,3 +498,104 @@ describe("nested loops", () => {
     ).rejects.toThrow(/-pass limit for one run/);
   });
 });
+
+describe("what a node's limit actually collects", () => {
+  /**
+   * A fetch node's `config.limit` is typed by a human into a plain field, and the
+   * runner used to read it with `Number(...)` straight into `results.slice`:
+   *
+   *     limit 3    -> 3 pages
+   *     limit -1   -> slice(0, -1) drops the LAST result, so 4 of 5
+   *     limit "abc"-> slice(0, NaN) reads none
+   *
+   * and every one of those runs reported `errors: []`, so a mistyped box changed
+   * the run with nothing to show for it. These tests execute the run and count
+   * the fetch spans that were actually recorded, which is the evidence the log
+   * quotes.
+   */
+  function fetchSpec(limit: unknown) {
+    const nodes = [
+      { id: "in", kind: "input", title: "Input" },
+      { id: "plan", kind: "plan", title: "Plan" },
+      { id: "search", kind: "search", title: "Search", config: { limit: 5 } },
+      { id: "fetch", kind: "fetch", title: "Fetch", config: { limit } },
+      { id: "out", kind: "output", title: "Output" },
+    ] as SpecNode[];
+    const edges = [
+      { id: "e1", source: "in", target: "plan", kind: "next" as const },
+      { id: "e2", source: "plan", target: "search", kind: "next" as const },
+      { id: "e3", source: "search", target: "fetch", kind: "next" as const },
+      { id: "e4", source: "fetch", target: "out", kind: "next" as const },
+    ];
+    return function (): Parameters<typeof runSpec>[0]["spec"] {
+      return { id: "g", name: "limit", nodes, edges, createdAt: 0, updatedAt: 0 };
+    }();
+  }
+
+  /** A driver set whose search returns five results and whose fetch counts calls. */
+  function countingDrivers(): Drivers & { fetched: string[] } {
+    const fetched: string[] = [];
+    const found = Array.from({ length: 5 }, (_, i) => ({
+      title: `r${i}`,
+      url: `https://example.test/${i}`,
+      snippet: "s",
+    }));
+    return {
+      fetched,
+      model: {
+        id: "m",
+        async complete() {
+          return { text: "q1" };
+        },
+      },
+      search: {
+        id: "s",
+        async search() {
+          return found;
+        },
+      },
+      fetch: {
+        id: "f",
+        async fetch({ url }) {
+          fetched.push(url);
+          return { url, title: url, text: "page" };
+        },
+      },
+    };
+  }
+
+  it("reads exactly the number of pages the node declares", async () => {
+    const drivers = countingDrivers();
+    await runSpec({ spec: fetchSpec(3), goal: "g", drivers, sink: memorySink(), traceId: "t" });
+    expect(drivers.fetched).toHaveLength(3);
+  });
+
+  it("floors a fractional limit instead of slicing at a fraction", async () => {
+    // slice(0, 1.5) keeps 2 entries (the end index is truncated by slice itself,
+    // but 2.9 truncates to 2 only because of ToIntegerOrInfinity); saying "1" and
+    // reading 1 is the honest reading of a field labelled "limit".
+    const drivers = countingDrivers();
+    await runSpec({ spec: fetchSpec(1.9), goal: "g", drivers, sink: memorySink(), traceId: "t" });
+    expect(drivers.fetched).toHaveLength(1);
+  });
+
+  it("falls back to the default when the limit is left empty", async () => {
+    // An empty box means "not filled in" and keeps the node default (3), rather
+    // than meaning "collect nothing".
+    const drivers = countingDrivers();
+    await runSpec({ spec: fetchSpec(""), goal: "g", drivers, sink: memorySink(), traceId: "t" });
+    expect(drivers.fetched).toHaveLength(3);
+  });
+
+  it("refuses to run a graph whose limit no run could honour", async () => {
+    // The runner refuses rather than coercing: a validation error is the signal a
+    // composer shows, and `errors: []` was what made this defect invisible.
+    await expect(
+      runSpec({ spec: fetchSpec(-1), goal: "g", drivers: countingDrivers(), sink: memorySink(), traceId: "t" }),
+    ).rejects.toThrow(/not a whole number of items/);
+    await expect(
+      runSpec({ spec: fetchSpec("abc"), goal: "g", drivers: countingDrivers(), sink: memorySink(), traceId: "t" }),
+    ).rejects.toThrow(/not a whole number of items/);
+  });
+});
+

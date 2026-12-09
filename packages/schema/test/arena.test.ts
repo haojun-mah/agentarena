@@ -4,6 +4,7 @@ import {
   defaultResearchSpec,
   executionOrder,
   loopPasses,
+  nodeLimit,
   validateSpec,
   type ArenaSpec,
   type SpecNode,
@@ -262,3 +263,69 @@ describe("loop passes", () => {
     expect(issue?.nodeId).toBe("inner");
   });
 });
+
+describe("a node's collection limit is a whole number of items", () => {
+  /**
+   * The composer offers "search limit" as a plain field, so a spec can declare
+   * anything a person typed. The runner used to read it with `Number(...)` and
+   * feed it to `slice`, where -1 silently drops the last result and NaN drops
+   * all of them: a fetch node declaring `limit: -1` read 9 pages of a 10-result
+   * set, `limit: "abc"` read none, and both runs reported no error.
+   */
+  function withLimit(limit: unknown): ArenaSpec {
+    return spec(
+      [
+        node("in", "input"),
+        node("search", "search", { config: { limit } }),
+        node("out", "output", { prompt: "answer" }),
+      ],
+      [
+        { id: "e1", source: "in", target: "search", kind: "next" },
+        { id: "e2", source: "search", target: "out", kind: "next" },
+      ],
+    );
+  }
+
+  it("accepts whole numbers and floors a fractional one", () => {
+    const nodeOf = (limit: unknown) => withLimit(limit).nodes[1]!;
+    expect(nodeLimit(nodeOf(3))).toBe(3);
+    expect(nodeLimit(nodeOf("3"))).toBe(3);
+    expect(nodeLimit(nodeOf(2.9))).toBe(2);
+    expect(nodeLimit(nodeOf(" 7 "))).toBe(7);
+  });
+
+  it("returns null for an empty field, so the caller's default applies", () => {
+    const nodeOf = (limit: unknown) => withLimit(limit).nodes[1]!;
+    // "" and "   " are "not filled in", not "collect nothing": Number("") is 0,
+    // which would have made an empty box silently change the run.
+    expect(nodeLimit(nodeOf(""))).toBeNull();
+    expect(nodeLimit(nodeOf("   "))).toBeNull();
+    expect(nodeLimit(nodeOf(undefined))).toBeNull();
+    expect(nodeLimit(nodeOf(null))).toBeNull();
+  });
+
+  it("returns null for a limit no run could honour", () => {
+    const nodeOf = (limit: unknown) => withLimit(limit).nodes[1]!;
+    expect(nodeLimit(nodeOf("abc"))).toBeNull();
+    expect(nodeLimit(nodeOf(-1))).toBeNull();
+    expect(nodeLimit(nodeOf(0))).toBeNull();
+    expect(nodeLimit(nodeOf(0.5))).toBeNull();
+    expect(nodeLimit(nodeOf(Infinity))).toBeNull();
+  });
+
+  it("rejects an unusable limit at validation time, naming the node", () => {
+    // Validation is where the composer can show it while the graph is drawn; the
+    // runner must never be the first thing to notice.
+    const issue = validateSpec(withLimit("abc")).find((i) => i.message.includes("limit"));
+    expect(issue?.severity).toBe("error");
+    expect(issue?.nodeId).toBe("search");
+    expect(issue?.message).toContain('"search" has limit "abc"');
+  });
+
+  it("says nothing about a limit it can honour, or one left empty", () => {
+    expect(validateSpec(withLimit(3)).filter((i) => i.message.includes("limit"))).toEqual([]);
+    expect(validateSpec(withLimit("")).filter((i) => i.message.includes("limit"))).toEqual([]);
+    expect(validateSpec(withLimit(-1)).some((i) => i.message.includes("limit"))).toBe(true);
+  });
+});
+

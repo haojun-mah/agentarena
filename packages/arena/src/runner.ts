@@ -1,6 +1,7 @@
 import {
   MAX_LOOP_PASSES,
   executionOrder,
+  nodeLimit,
   validateSpec,
   type ArenaSpec,
   type SpecNode,
@@ -184,7 +185,7 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
           break;
         }
         case "search": {
-          const limit = Number(node.config?.limit ?? 5);
+          const limit = nodeLimit(node) ?? 5;
           const batch = queries.length > 0 ? queries : [goal];
           const collected: SearchResult[] = [];
           for (const query of batch) {
@@ -212,7 +213,7 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
         case "fetch": {
           if (!drivers.fetch) throw new Error("no fetch driver configured");
           const pages: string[] = [];
-          for (const result of results.slice(0, Number(node.config?.limit ?? 3))) {
+          for (const result of results.slice(0, nodeLimit(node) ?? 3)) {
             checkAborted();
             // Search drivers hand back whatever the index contained, and a URL
             // that does not parse must cost this one page, not the node: the

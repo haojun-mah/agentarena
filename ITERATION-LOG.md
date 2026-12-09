@@ -899,14 +899,88 @@ the ones quoted here: baseline still `2 failed | 39 passed`, candidate `41 passe
 build 0, typecheck 0, gate 0 (current-arm tests sha256 `4d54fccf83a9f043`). The
 evaluation record is immutable at v1 and was not rewritten.
 
-## Round-2 summary (iterations 11–16)
+## Iteration 17 — a node's collection limit silently changed what the run collected
 
-Six further iterations, six promotions, brain v11 → v16, on branch
+**Stage that promoted it:** run `run_mxfnp6in_6f1d326b4485` (verdict pass, 3/3,
+1.00) → lesson `lesson_mxfnpdsq_010eb69d4fa0` (curate: merge) → evaluate on case
+`node-collection-limit` plus all sixteen re-executed suite cases (0.67 → 1.00, no
+critical regression) → `promote --approve` → **brain v17**. Ablation valid on the
+same case set (stub 0.00 vs baseline 0.67, delta +0.667, no stub false positive).
+
+**Problem.** `packages/arena/src/runner.ts` read a node's collection limit out of
+the composer's `config` object and handed it straight to `slice`:
+
+    case "search": { const limit = Number(node.config?.limit ?? 5); …
+    case "fetch":  { for (const result of results.slice(0, Number(node.config?.limit ?? 3))) {
+
+`config.limit` is a plain field in the composer and `validateSpec` had no rule
+about it, so it held whatever a person typed. Executed through `runSpec` with a
+counting fetch driver over a five-result search set:
+
+    limit 3      -> 3 pages   errors: none
+    limit "abc"  -> 0 pages   errors: none
+    limit -1     -> 4 of 5    errors: none   (slice(0, -1) drops the LAST result)
+    limit 0      -> 0 pages   errors: none
+    limit "  "   -> 0 pages   errors: none
+    limit 1.9    -> 1 page    errors: none
+
+Each of those runs reported `errors: []`, so the trace agreed with a run that did
+less than the graph drew. `-1` reading *more* than nothing but fewer than all is
+the worst of the set: a plausible-looking number that silently truncates the
+tail, where the node it truncates is the last search result.
+
+**Change.** The rule moved into `packages/schema/src/arena.ts` as an exported
+`nodeLimit(node)`, next to `validateSpec`, so the composer and the runner cannot
+drift apart:
+
+- `undefined`/`null` and an empty `""`/`"   "` → `null`, meaning "use the
+  caller's default" — an empty box is *not filled in*, and `Number("") === 0`
+  would have made it mean "collect nothing");
+- a fractional value → `Math.floor`;
+- unparseable, non-finite, or below 1 → `null`.
+
+`validateSpec` now turns a **declared** limit that `nodeLimit` cannot honour into
+an `error` naming the node and quoting the value, and the runner refuses to start
+such a graph instead of coercing it. The two questions are deliberately separate
+functions — `isLimitDeclared(node)` and `nodeLimit(node)` — because the first
+draft collapsed them and made an empty field an error, which the first candidate
+run caught (`5 failed | 47 passed`) before it could become the record.
+
+**Evidence.**
+- Baseline arm (schema + arena source stashed, new tests present): `pnpm -r
+  --no-bail run test` exit 1 — 171 passed, 7 failed (`packages/schema` 5 failed |
+  47 passed of 52, `packages/arena` 2 failed | 32 passed of 34, the other three
+  packages green). Build 0, typecheck 0, gate 0, the gate reporting `baseline: 7
+  failing test(s), all declared new`.
+- Candidate arm: exit 0 — 178 passed, 0 failed (schema 52, viewer 18, arena 34,
+  pi-trace 33, server 41). Build 0, typecheck 0, gate 0.
+- Measured scores: baseline 0.667 (2/3), candidate 1.000 (3/3), computed by
+  `loopctl.py` from the arms' exit codes and output sha256s.
+- The re-executed suite grew to sixteen historical cases (all sixteen promoted
+  lessons, iterations 1–16), each still 0.67 → 1.00 against its own baseline arm.
+- Nine new tests. Five in `packages/schema/test/arena.test.ts` pin the helper's
+  contract and the validation error; four in `packages/arena/test/runner.test.ts`
+  **execute the run** and count the fetch spans actually recorded (3 declared → 3
+  fetched, 1.9 → 1, empty → the node default of 3, `-1`/`"abc"` → refuses to
+  start), because asserting on the helper alone cannot show that a run changed.
+- Seven of the nine failed on the unmodified tree. The two that passed —
+  "reads exactly the number of pages the node declares" and "floors a fractional
+  limit" — are pins on the ordinary cases (`3` and `1.9` where `slice` already
+  truncated the same way), so they guard the fix from turning into a redesign.
+- The candidate arm was re-run once: the first attempt exited 2 on build and
+  typecheck with `src/arena.ts(132,57): error TS18048: 'node.config' is possibly
+  'undefined'`, from the error message quoting `node.config.limit` directly.
+  Changing it to `node.config?.limit` produced the arm quoted above.
+
+## Round-2 summary (iterations 11–17)
+
+Seven further iterations, seven promotions, brain v11 → v17, on branch
 `agentarena/self-improve-2` off the audited round-1 head `5b78548`. Three
 defects were in the two halves of the graph contract — the schema that validates
 a graph and the runner that executes it — one was in the viewer's number
 formatting, a package the suite had never touched, one was in the driver layer
-that shells out to the model, and one was in the server's run store.
+that shells out to the model, one was in the server's run store, and one was in
+the reading of human-authored config by the schema and the runner.
 
 | # | Defect | Where | Tests before → after |
 | --- | --- | --- | --- |
@@ -916,11 +990,12 @@ that shells out to the model, and one was in the server's run store.
 | 14 | formatters picked a unit from the raw value then rounded inside it (`60.0s`, `1m 60s`, `1000k`, `1024.0 KB`, `+-1500ms`); the viewer had no tests at all | `apps/viewer/src/lib/format.ts`, `apps/viewer/package.json` | 152 → 161 |
 | 15 | the model prompt was one argv entry, so a prompt past 128 KiB threw `spawn E2BIG`; start failures reported a bare `spawn … ENOENT` | `packages/arena/src/drivers.ts` | 162 → 166 |
 | 16 | a delete that failed (read-only `runs/`) answered `404 run_not_found` while GET still served the file | `packages/server/src/server.ts` | 167 → 169 |
+| 17 | a node limit of `-1` collected 9 of 10 results and `"abc"` collected none, both reporting no error | `packages/schema/src/arena.ts`, `packages/arena/src/runner.ts` | 171 → 178 |
 
 Each row's before-figure is its own baseline arm's passed total (source stashed,
 that iteration's new tests present and failing) and its after-figure is its own
 candidate arm's, both readable in `.self-improve/work/iter<N>/`. The before-figure
-climbs across the rows (123, 130, 136, 152, 162, 167) simply because the suite kept
+climbs across the rows (123, 130, 136, 152, 162, 167, 171) simply because the suite kept
 growing as each earlier iteration's tests landed; each pair is a real
 baseline/candidate arm on the same tree. There are no hardcoded scores anywhere
 in this record: baseline 0.667 and candidate 1.000 are what `loopctl.py`

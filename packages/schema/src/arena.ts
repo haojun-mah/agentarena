@@ -120,6 +120,21 @@ export function validateSpec(spec: ArenaSpec): SpecIssue[] {
         nodeId: node.id,
       });
     }
+    // A limit the runner cannot honour has to be an error, not a coercion: see
+    // nodeLimit. `slice(0, -1)` drops the last result and `slice(0, NaN)` drops
+    // all of them, so a mistyped field quietly runs a different graph than the
+    // one on the canvas.
+    if ((node.kind === "search" || node.kind === "fetch") && isLimitDeclared(node)) {
+      if (nodeLimit(node) === null) {
+        issues.push({
+          severity: "error",
+          message:
+            `"${node.title}" has limit ${JSON.stringify(node.config?.limit)}, which is not a whole number of items; ` +
+            "use 1 or more, or leave it empty for the default.",
+          nodeId: node.id,
+        });
+      }
+    }
   }
 
   for (const edge of spec.edges) {
@@ -213,6 +228,47 @@ export function validateSpec(spec: ArenaSpec): SpecIssue[] {
   }
 
   return issues;
+}
+
+/**
+ * Whether a spec actually declares a limit, as opposed to leaving the field empty.
+ *
+ * `undefined`, `null`, `""` and `"   "` all mean "not filled in" and keep the
+ * caller's default; a declared value has to be usable.
+ */
+function isLimitDeclared(node: SpecNode): boolean {
+  const raw = node.config?.limit;
+  if (raw === undefined || raw === null) return false;
+  return !(typeof raw === "string" && raw.trim() === "");
+}
+
+/**
+ * The per-node collection limit a spec declares in `config.limit`.
+ *
+ * The composer offers "search limit" as a plain field, so what arrives here is
+ * whatever a human typed: `5`, `"5"`, `""`, `2.5`, `-1`. `Number()` turns those
+ * into 5, 5, 0, 2.5 and -1, and `results.slice(0, -1)` silently drops the LAST
+ * result while `slice(0, 0.5)` keeps only the first — a fetch node that says
+ * "limit 1.5" reads 2 pages and a search node that says "limit -1" reads all but
+ * one, with nothing failing. Every caller wants the same answer, so the rule
+ * lives here and is exported: a missing or unusable limit means "use the default",
+ * a fractional one rounds down, and anything below 1 is a validation error rather
+ * than a silent reinterpretation of what the user drew.
+ *
+ * Returns null when the value cannot be used, so a caller can fall back to its own
+ * default *and* the composer can report it, instead of each site inventing a
+ * coercion and disagreeing.
+ */
+export function nodeLimit(node: SpecNode): number | null {
+  const raw = node.config?.limit;
+  if (raw === undefined || raw === null) return null;
+  // A string field arrives from a text input: "" and "   " are "not filled in",
+  // not zero. Number("") === 0 would turn an empty box into "collect nothing".
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(value)) return null;
+  const floored = Math.floor(value);
+  return floored < 1 ? null : floored;
 }
 
 /**
