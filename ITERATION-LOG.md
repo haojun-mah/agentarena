@@ -1162,8 +1162,10 @@ demonstrated that by rewriting a recorded arm to drop one passing test and lower
 its total, which still reported `NO REGRESSION`. `loopctl.py` now also requires
 that the candidate arm ran at least as many tests as its baseline arm and that
 every test declared new and failing on the baseline arm passes on the candidate
-arm; with that in place the same rewrite reports `184 test(s) ran here against 185
-in the baseline arm` and exits 1. The check was added so that it only speaks when
+arm; with that in place the same rewrite reports `186 test(s) ran here against 187
+in the baseline arm` and exits 1 (the demonstrated number is from iteration 18's
+final arms; the same probe on the earlier 185-test arms reported `184 against
+185`). The check was added so that it only speaks when
 it disagrees, which is why all fourteen recorded gate outputs from iterations
 11–18 re-run byte-identically and the sealed hashes above still verify.
 Residual limit: a count cannot tell a *substituted* test from a real one, only a
