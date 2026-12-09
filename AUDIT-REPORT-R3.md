@@ -26,10 +26,10 @@ reproduced, on my own machine, from the pushed commits, on trees I built myself:
 - **iteration 19's crash**: `big140k` (140,000 spans, 30.8 MB) against a viewer built
   from `e4e1f30` reaches `Inspector.targetCrashed` on my host too, and the CDP
   connection then times out — `{"drawnRows":null,"peakNodes":0,"crashed":"crashed"}`;
-- **iteration 19's fix**: the same trace against a viewer built from `871766d` opens in
-  **946 ms / 930 ms** (two runs) with **34 rows**, `scrollHeight 3,360,040`,
-  `spacerPx 3,360,000`, on `.timeline-scroll`. The headline after-figure reproduces to
-  within 2%;
+- **iteration 19's fix**: the same trace against a viewer built from `871766d` opens with
+  **34 rows**, `scrollHeight 3,360,040` and `spacerPx 3,360,000` (= 140,000 × 24) on
+  `.timeline-scroll`, at **946 ms** on my own probe and **861 / 930 ms** on the round's
+  probe — the claimed 930 ms reproduces to within 2%, and the row count exactly;
 - **iteration 20's defect**: a run file with spans but no `totals` against a server
   built from `e4e1f30` blanks the viewer — `bodyTextLen 0`, `sidebarRows 0`,
   `htmlBytes 578`, `TypeError: Cannot read properties of undefined (reading
@@ -89,7 +89,7 @@ scripts. Nothing here comes from the improver's `.self-improve/` state.
 | Claim | Result |
 | --- | --- |
 | `big140k` crashes the `e4e1f30` viewer | **Reproduced** — `crashed`, then `cdp-timeout` |
-| `big140k` opens in ~930 ms / 34 rows on `871766d` | **Reproduced** — 946 ms and 930 ms, 34 rows both times |
+| `big140k` opens in ~930 ms / 34 rows on `871766d` | **Reproduced** — 946 / 861 / 930 ms across three runs, 34 rows every time |
 | The 140k spacer describes the whole list | **Reproduced** — `spacerPx 3,360,000` = 140,000 × 24 |
 | A totals-less run blanks the `e4e1f30` viewer | **Reproduced** — 0 bytes of text, `durationMs` TypeError |
 | The `871766d` server serves that run instead | **Reproduced** — `HTTP 200` + 4 named repairs |
