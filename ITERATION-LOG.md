@@ -482,6 +482,73 @@ Re-probed on the patched tree:
 
 ---
 
+## Iteration 11 — a long trace could not be rendered at all: the tree algebra recursed per depth
+
+**Stage that promoted it:** run `run_mxflj5ui_ddf7e048ca11` (verdict pass, 3/3,
+score 1.00) → lesson `lesson_mxflj9xs_230ef2a85ef6` (curate: merge) → evaluate
+case `deep-trace-stack` plus all ten re-executed suite cases (0.67 → 1.00, no
+critical regression) → `promote --approve` → **brain v11**. Ablation on the same
+case set: valid (stub 0.00, baseline 0.67, delta +0.67, no stub false positive).
+
+**Problem.** `packages/schema/src/tree.ts` builds every projection the viewer
+renders from one flat span list, and all three traversals walked the tree by
+recursion — one stack frame per parent hop. `buildForest`'s `sortRec` assigned
+depth recursively, `flattenForest`'s `walk` recursed per node, and `findCycle`
+(the check `validateSpans` runs on every ingest) recursed per parent hop. A pi
+session parents every entry to the previous one, so trace depth grows with run
+length and nothing in the pipeline caps it: the deeper the session, the deeper
+the recursion.
+
+Probed on the unmodified tree with a linear span chain, and with a realistic
+session shape (`adaptSession` over a synthetic 6,000-entry session, every entry
+attached to the previous one, producing a 6,001-deep span chain):
+
+    buildForest(20k chain)            -> RangeError: Maximum call stack size exceeded
+    flattenForest(20k chain)          -> RangeError: Maximum call stack size exceeded
+    buildTimelineRows(20k chain)      -> RangeError: Maximum call stack size exceeded
+    buildGraph(20k chain)             -> RangeError: Maximum call stack size exceeded
+    validateSpans(20k, deepest-first) -> RangeError: Maximum call stack size exceeded
+
+Bisected on the unmodified tree, the first depth that throws is **5,542**; a
+3,000-entry session renders and a 6,000-entry session does not. The route that
+serves a trace to the viewer is what throws, so the failure is "this run cannot
+be opened", not a slow render. `findCycle` carried a second, quieter defect: it
+located the cycle's start with `stack.indexOf(id)`, an O(depth) scan per hop, so
+validation was quadratic in depth even when nothing recursed.
+
+**Change.** `buildForest` sorts children and assigns `depth` over an explicit
+work list of `(node, depth)` pairs; `flattenForest` flattens with an explicit
+stack pushed in reverse so pops come out in the same depth-first order;
+`findCycle` walks each parent chain iteratively, keeps its own `path` array and a
+`path`-index map instead of scanning `stack`. No depth limit, no truncation, and
+the orders are unchanged — children by start then id, `depth` per node,
+depth-first flatten. Re-probed on the patched tree: all four projections build a
+20k-deep chain, `validateSpans` accepts the same chain deepest-first, a real
+6,000-entry session adapts and renders, and a real cycle in a deep chain is still
+found and still names the spans on it.
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): `pnpm -r --no-bail run test`
+  exit 1 — 123 passed, 5 failed, all five declared new (every other package
+  green). Build exit 0, typecheck exit 0, regression gate exit 0.
+- Candidate arm: exit 0 — 128 passed, 0 failed; build 0, typecheck 0, gate 0.
+- Scores are now **measured, not written**: `loopctl.py` scores an arm as
+  passed-criteria / judged-criteria from that arm's own executed witnesses, so
+  this iteration records baseline 0.667 (2/3 — `tests-pass` false) and candidate
+  1.000 (3/3). No literal score exists in the harness any more.
+- `no-regression` is now a **computed gate with its own exit code**
+  (`loopctl.py gate`): it parses the arm's recorded failing-test list and
+  requires the baseline arm's failures to be exactly the declared new tests and
+  the candidate arm to add no failure at all. It ran as a witnessed command in
+  both arms (exit 0 each), instead of being a `true` in metadata.
+- Build and typecheck are separate witnesses with separate hashes (round-1 audit
+  C5): `build.txt` and `typecheck.txt` both exist per arm, plus one chained
+  `buildtypecheck` witness so the criterion has exactly one command per arm.
+- Five regression tests in `packages/schema/test/tree.test.ts` (`deep traces`):
+  forest, flatten, timeline+graph, cycle-free deepest-first validation, and a
+  real cycle still reported with span names — all on a 20,000-deep chain, none
+  timing-dependent.
+
 ## Summary
 
 Ten iterations, ten promotions, one branch. Brain accumulated v1 → v10 with every

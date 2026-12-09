@@ -283,3 +283,76 @@ describe("validateSpans kind and status", () => {
     expect(issues.filter((i) => i.code === "unknown-kind" || i.code === "unknown-status")).toEqual([]);
   });
 });
+
+describe("deep traces", () => {
+  // A pi session chains every entry under the previous one (probe on a real
+  // 1,142-deep session), so a long agent run is a near-linear span chain. The
+  // projections below walked that chain by recursion, one stack frame per hop,
+  // which throws `RangeError: Maximum call stack size exceeded` around 6k
+  // entries — before the viewer can render anything, in the route that serves
+  // the trace. These tests fix the depth, not the machine: nothing here is
+  // timing-sensitive.
+  const CHAIN = 20_000;
+
+  function chain(depth: number): Span[] {
+    const spans: Span[] = [];
+    for (let i = 0; i < depth; i += 1) {
+      spans.push(span({ id: `s${i}`, parentId: i === 0 ? null : `s${i - 1}`, start: i, end: i + 1 }));
+    }
+    return spans;
+  }
+
+  it("builds a forest from a 20k-deep chain", () => {
+    const forest = buildForest(chain(CHAIN));
+    expect(forest).toHaveLength(1);
+    expect(forest[0]!.span.id).toBe("s0");
+    // depth is per node, and the deepest node really is 19,999 hops down.
+    const flat = flattenForest(forest);
+    expect(flat).toHaveLength(CHAIN);
+    expect(flat[0]!.depth).toBe(0);
+    expect(flat[CHAIN - 1]!.depth).toBe(CHAIN - 1);
+    expect(flat[CHAIN - 1]!.span.id).toBe(`s${CHAIN - 1}`);
+  });
+
+  it("flattens a 20k-deep chain in depth-first order", () => {
+    const ids = flattenForest(buildForest(chain(CHAIN))).map((n) => n.span.id);
+    expect(ids).toHaveLength(CHAIN);
+    expect(ids[0]).toBe("s0");
+    expect(ids[CHAIN - 1]).toBe(`s${CHAIN - 1}`);
+  });
+
+  it("builds timeline rows and a graph from a 20k-deep chain", () => {
+    const rows = buildTimelineRows(chain(CHAIN));
+    expect(rows).toHaveLength(CHAIN);
+    expect(rows[CHAIN - 1]!.depth).toBe(CHAIN - 1);
+    const graph = buildGraph(chain(CHAIN));
+    expect(graph.nodes).toHaveLength(CHAIN);
+    expect(graph.edges).toHaveLength(CHAIN - 1);
+  });
+
+  it("detects no cycle in a 20k-deep chain even when it arrives deepest-first", () => {
+    // Cycle detection walked parents recursively, and the span order the adapter
+    // produces is oldest-first, so the *first* visit is the shallowest and the
+    // walk is one hop per call. Reversing the input (a trace exported in any
+    // other order) makes every hop a fresh recursive call from the deepest leaf.
+    const forward = validateSpans(chain(CHAIN));
+    expect(forward.issues.filter((i) => i.code === "cycle-detected")).toEqual([]);
+    expect(forward.spans).toHaveLength(CHAIN);
+    const reversed = validateSpans([...chain(CHAIN)].reverse());
+    expect(reversed.issues.filter((i) => i.code === "cycle-detected")).toEqual([]);
+    expect(reversed.spans).toHaveLength(CHAIN);
+  });
+
+  it("still finds a real cycle in a deep chain and names it", () => {
+    // The rewrite must keep the reported path: a chain whose root points back at
+    // its own deepest leaf is a cycle, and the message names the spans involved.
+    const spans = chain(CHAIN);
+    spans[0] = { ...spans[0]!, parentId: `s${CHAIN - 1}` };
+    const { issues } = validateSpans(spans);
+    const cycle = issues.find((i) => i.code === "cycle-detected");
+    expect(cycle).toBeDefined();
+    expect(cycle?.message).toContain("s0");
+    expect(cycle?.message).toContain(`s${CHAIN - 1}`);
+    expect(cycle?.severity).toBe("error");
+  });
+});
