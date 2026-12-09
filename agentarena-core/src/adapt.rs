@@ -924,6 +924,10 @@ fn to_content(content: Option<&Value>) -> Vec<SpanContent> {
                 }
             }
             "toolCall" => {
+                // `arguments` is passed through raw, not truncated: the TypeScript
+                // adapter only truncates it where it lands in `attributes.input`.
+                // Truncating here too turned a JSON object into a string in
+                // content blocks and made the two servers disagree.
                 out.push(SpanContent::ToolCall {
                     id: block
                         .get("id")
@@ -935,7 +939,7 @@ fn to_content(content: Option<&Value>) -> Vec<SpanContent> {
                         .and_then(Value::as_str)
                         .unwrap_or("tool")
                         .to_string(),
-                    arguments: truncate_json(block.get("arguments")).unwrap_or(Value::Null),
+                    arguments: block.get("arguments").cloned().unwrap_or(Value::Null),
                 });
             }
             "image" => {
@@ -1005,7 +1009,10 @@ fn first_user_text(entries: &[Value]) -> Option<String> {
         }
         if let Some(text) = first_text(message.get("content")) {
             let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            return Some(clip_chars(&collapsed, 120));
+            // `truncateText`, not a plain clip: the TS adapter appends
+            // "…[N chars truncated]" to an over-long name, and the viewer shows
+            // the name verbatim, so matching it keeps the two servers identical.
+            return Some(truncate_text(&collapsed, 120));
         }
     }
     None
@@ -1023,12 +1030,30 @@ pub fn truncate_text(text: &str, max: usize) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let len = text.chars().count();
+    // Length is measured in UTF-16 code units to match `String.prototype.length`
+    // in the TypeScript adapter; only the head is ever shown, so the difference
+    // matters solely for the "N chars truncated" tail.
+    let len = text.encode_utf16().count();
     if len <= max {
         return text.to_string();
     }
-    let head: String = text.chars().take(max).collect();
+    let head = take_utf16(text, max);
     format!("{}\n…[{} chars truncated]", head, len - max)
+}
+
+/// First `count` UTF-16 code units of `text`, never splitting a surrogate pair.
+fn take_utf16(text: &str, count: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if used + width > count {
+            break;
+        }
+        used += width;
+        out.push(ch);
+    }
+    out
 }
 
 /// Truncate a JSON value by serialising it; over-long payloads become a string.
@@ -1038,9 +1063,9 @@ pub fn truncate_json(value: Option<&Value>) -> Option<Value> {
         return Some(Value::Null);
     }
     match serde_json::to_string(value) {
-        Ok(text) if text.chars().count() <= MAX_ATTRIBUTE_CHARS => Some(value.clone()),
+        Ok(text) if text.encode_utf16().count() <= MAX_ATTRIBUTE_CHARS => Some(value.clone()),
         Ok(text) => {
-            let head: String = text.chars().take(MAX_ATTRIBUTE_CHARS).collect();
+            let head = take_utf16(&text, MAX_ATTRIBUTE_CHARS);
             Some(Value::String(format!("{}…[truncated]", head)))
         }
         Err(_) => Some(Value::String("[unserializable]".to_string())),
@@ -1064,9 +1089,15 @@ fn summarize_details(details: Option<&Value>) -> Option<Value> {
 }
 
 fn byte_length_of(value: Option<&Value>) -> usize {
+    // JS `JSON.stringify(x).length` counts UTF-16 code units, not bytes. A
+    // multi-byte character therefore differs by one per byte above two; the
+    // viewer shows this number, so it has to match the node server's.
     match value {
         None | Some(Value::Null) => 0,
-        Some(v) => serde_json::to_string(v).map(|s| s.len()).unwrap_or(0),
+        Some(v) => match serde_json::to_string(v) {
+            Ok(text) => text.encode_utf16().count(),
+            Err(_) => 0,
+        },
     }
 }
 

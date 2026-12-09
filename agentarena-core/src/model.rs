@@ -122,7 +122,7 @@ pub struct SpanUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
     /// USD cost, total for this span.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "js_number::opt")]
     pub cost: Option<f64>,
 }
 
@@ -189,15 +189,13 @@ pub struct Span {
     /// `None` while the span is still open (status "running").
     pub end: Option<Millis>,
     pub status: SpanStatus,
-    /// Arbitrary structured detail; adapters put raw payloads here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<Map<String, Value>>,
-    /// Ordered content blocks, for llm/message/tool spans.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<Vec<SpanContent>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<SpanUsage>,
     /// Model identifier, when the span represents an LLM call.
+    ///
+    /// Field order matters: serde writes fields in declaration order and the
+    /// viewer's `JSON.stringify`-based parity checks compare the two servers
+    /// byte for byte. The adapter constructors in `packages/pi-trace/src/adapt.ts`
+    /// spread `model`, `provider` and `errorMessage` in before `attributes`, so
+    /// they are declared here in that same position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +206,14 @@ pub struct Span {
     /// Error message when status is "error".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Arbitrary structured detail; adapters put raw payloads here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Map<String, Value>>,
+    /// Ordered content blocks, for llm/message/tool spans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<SpanContent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SpanUsage>,
     /// How many child spans were dropped/folded by an adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_children: Option<u32>,
@@ -315,6 +321,7 @@ pub struct TraceTotals {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    #[serde(serialize_with = "js_number::plain")]
     pub cost: f64,
     /// Wall-clock duration of the whole trace.
     pub duration_ms: i64,
@@ -413,6 +420,32 @@ impl Trace {
             started_at: self.started_at,
             ended_at: self.ended_at,
             totals: self.totals,
+        }
+    }
+}
+
+/// One row of `/api/runs`.
+///
+/// JSON numbers are written the way `JSON.stringify` writes them: a float with no
+/// fractional part prints without the trailing `.0`. Both forms parse to the same
+/// double, so this changes nothing for the viewer — it just makes the Rust and node
+/// responses byte-identical, which is what the parity test asserts.
+pub mod js_number {
+    use serde::Serializer;
+
+    /// Serialize `f64` as an integer when it is integral, as JS does for `0`.
+    pub fn plain<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if value.is_finite() && value.fract() == 0.0 && value.abs() < 9.0e15 {
+            serializer.serialize_i64(*value as i64)
+        } else {
+            serializer.serialize_f64(*value)
+        }
+    }
+
+    pub fn opt<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => plain(v, serializer),
+            None => serializer.serialize_none(),
         }
     }
 }
