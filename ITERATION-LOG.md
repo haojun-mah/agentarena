@@ -1135,11 +1135,51 @@ elements — per span in the document.
 **Problem, measured in real Chrome (Chromium 1255) against the viewer built from
 `e4e1f30` and served by `packages/server`:**
 
-| trace | spans | DOM nodes | heap | rows painted | worst scroll frame |
+| trace | spans | elements in the document | heap | rows painted | scroll frame (first → settled) |
 | --- | --- | --- | --- | --- | --- |
-| ctl2k | 2,000 | 53,176 | 18 MB | 248 ms | 20 ms |
-| ctl10k | 10,000 | 354,113 | 96 MB | 1,203 ms | **105 ms** |
-| big140k | 140,000 | **1,130,015** | **398 MB** | never — renderer crashed | — |
+| ctl2k | 2,000 | **28,365** | 18 MB | 248 ms | 39 ms → 29 ms |
+| ctl5k | 5,000 | **70,365** | — | — | — |
+| ctl10k | 10,000 | **140,365** | 96 MB | 1,203 ms | 58–87 ms → 53–56 ms |
+| ctl20k | 20,000 | **280,365** | — | — | — |
+| big140k | 140,000 | ≥1.97M by the same 14.1/span, never settled | **398 MB peak** | never — renderer crashed | — |
+
+The element column is `document.getElementsByTagName("*").length` on the rendered page,
+which `.probe/elements.mjs` reads directly: **14.1 elements per span, flat** — 28,365 at
+2,000 spans, 70,365 at 5,000, 140,365 at 10,000, 280,365 at 20,000. That is the one row of
+thirteen elements plus text the component draws, multiplied by the span count, and it is
+what makes the defect linear in trace size.
+
+This table was corrected after the round-3 audit (F1-R3, F3-R3). It previously read
+"DOM nodes" for all three cells and gave 53,176 / 354,113 / 1,130,015, which came from CDP
+`Performance.getMetrics` `Nodes` — a counter that is not the DOM and is GC-dependent, so
+identical 843-element pages read 1,214 to 2,827 across four runs. Worse, the 140k cell was
+that counter's **peak sampled before the renderer crashed**, compared against two settled
+samples; the three cells divided by their span counts gave 26.6, 35.4 and 8.07 nodes per
+span for a structure that costs 14.1. The honest comparison keeps only like-for-like
+settled element counts, which is what the table above now holds. The 140k row states its
+figure as an extrapolation from the measured 14.1/span rather than a reading, because on
+that trace there is no settled page to read.
+
+**The heap and scroll columns are unchanged in substance.** The 140k heap figure is a peak
+(398 MB, sampled before the crash) and is labelled as one; the scroll column now names the
+first frame after mount and the settled figure separately, because on a 140k-row list the
+first scroll costs 210 ms while settled frames are 16–17 ms (measured with
+`.probe/eager-scroll.mjs`), and publishing only the settled number would hide that.
+The pairs are like-for-like measurements of the same probe on both builds
+(`.probe/scroll-compare.mjs`, six rAF-to-rAF deltas of 600 px each, median of the last five):
+
+| build | ctl10k, run 1 | ctl10k, run 2 | ctl2k |
+| --- | --- | --- | --- |
+| `e4e1f30` (unwindowed) | 87 ms first / 53 ms settled | 58 ms / 56 ms | 39 ms / 29 ms |
+| `871766d` (windowed) | 23 ms / 17 ms | 12 ms / 17 ms | 18 ms / 17 ms |
+
+The base build's frame cost moves between runs — 53 and 56 ms settled, 87 and 58 ms first — so
+the honest statement is "about 55 ms settled, with the first scroll 58–87 ms" against "17 ms
+settled either way". The head build is stable across runs, which is the expected shape: it does
+the same 42 rows of work per frame regardless of trace size. The original single "20 ms" ctl2k
+cell was one reading of this; the numbers above are the same measurement with the scroller named
+explicitly on each build, because the base build scrolls `.timeline` and the windowed build
+scrolls a `.timeline-scroll` element that iteration 19 introduced.
 
 `big140k` reached `Inspector.targetCrashed` and `Page.captureScreenshot` answered
 `{"code":-32603,"message":"Internal error"}`. Server-side rendering of the same
@@ -1158,9 +1198,22 @@ list length, falling back to the top for a negative or `NaN` offset. `TimelineVi
 that slice absolutely positioned inside a full-height spacer, so the scrollbar, the axis
 and each row's offset still describe every row; the scroll container moved inside the
 component so the axis stays above it, and the viewport is measured on layout with a
-`ResizeObserver` as well as on scroll. Measured after: `big140k` opens in 930 ms with 34
-drawn rows, 1,299 DOM nodes, 122 MB heap, 69 KB of markup and a 17 ms worst frame; ctl10k
-goes from a 105 ms frame to 20 ms.
+`ResizeObserver` as well as on scroll.
+
+Measured after, with `.probe/elements.mjs` so the column is an element count and not the
+CDP counter the pre-fix table used: `big140k` opens in 930 ms (two runs: 930 ms, 2,330 ms with the run list of eight) and the document holds **987
+elements** (1,347 including text nodes) for **42 drawn rows** and 69,873 bytes of markup —
+against 140,000 rows' worth of elements before. The count does not grow with the trace:
+ctl2k, ctl10k and ctl20k each read 955 elements / 42 rows / 68,9xx bytes, and the 140k page
+reads 987 because it is one run larger in the sidebar (eight runs listed instead of four
+that probe's data dir held). Heap is 122 MB at 140k. Settled scroll frames are 16–17 ms on the 140k list, with one **210 ms** first scroll
+after mount, which is the cost of the 140k-row spacer mounting and not a scrolling cost.
+
+This paragraph previously said "34 drawn rows, 1,299 DOM nodes". The row count depends on
+the measured viewport height (34 at the 626 px scroller height of the original probe, 42 at
+the taller one `elements.mjs` reports), and the node figure was the CDP `Nodes` counter, not
+a DOM count — corrected per F3-R3. The comparison it supports (140,000 rows → a few dozen,
+crash → under a second) is unaffected.
 
 One bug of my own, found by screenshotting the result rather than trusting the numbers: an
 absolutely positioned grid row is shrink-to-fit, so `240px minmax(0,1fr)` collapsed its
@@ -1174,16 +1227,22 @@ collection and reported no test name at all). Current: 192 passed / 0 failed acr
 packages (schema 57, arena 34, pi-trace 33, viewer 27, server 41), build and typecheck
 clean, gate exit 0.
 
-**Why the baseline arm says 186 when the branch it was cut from has 187.** Five of the six
-tests are new and one is a rewrite: the pre-existing
-`draws one row per span, nested spans in depth-first order` asserted exactly the behaviour
-this iteration removes, so it became `draws the rows in depth-first order, and says how
-tall the undrawn rest is`, which fails on the baseline arm and is counted among the six. The
-arm total is therefore 192 (187 − 1 renamed + 6 new), and the net gain on this iteration is
-five tests, not six. The 187 figure was re-measured on a clean worktree of `e4e1f30` with the
-packages built (schema 57, arena 34, pi-trace 33, viewer 22, server 41); an unbuilt worktree
-reports 183, because the viewer's timeline test cannot resolve `@agentarena/schema` and its
-whole file fails to collect.
+**The 186 / 187 / 183 numbers, in one table.** The round's most-asked question is why three
+different totals describe the same base tree. They are three different trees:
+
+| tree | what it is | tests | passing | why |
+| --- | --- | --- | --- | --- |
+| `e4e1f30`, packages built | the round-2 head, measured directly | **187** | 187 | schema 57 + arena 34 + pi-trace 33 + viewer 22 + server 41 |
+| `e4e1f30`, packages not built | same commit, `packages/*/dist` removed | **183** | 183 | viewer drops 22 → 18: `apps/viewer/test/timeline.test.tsx` fails to *collect* when `@agentarena/schema` has no `dist`, and a failed collection runs none of its four tests |
+| iteration 19 baseline arm | `e4e1f30` plus this iteration's six test changes | **192** | **186** | six added, one of them replacing the now-obsolete `draws one row per span, nested spans in depth-first order`, so 187 − 1 + 6; the six new ones fail by design |
+| iteration 19 current arm | the fix applied | **192** | **192** | the same 192, none failing |
+| head `871766d` | both iterations | **210** | 210 | 187 − 1 + 6 = 192 after iteration 19, then +18 from iteration 20 |
+
+So 186 is `187 − 1 rewritten` and is a property of the arm, not a regression; 183 is an
+unbuilt tree and is an artefact of the measurement, not a third opinion. The net gain from
+iteration 19 is five tests, not six. All five rows were re-measured rather than derived:
+187 and 183 on clean worktrees of `e4e1f30` (with and without a build), 186 and 192 by
+re-running both arms, 210 by the suite.
 
 ## Iteration 20 — one malformed run file blanked the whole viewer
 
@@ -1206,7 +1265,8 @@ back as a `Trace`:
 
 The sidebar formats `run.totals.durationMs` during its first render
 (`apps/viewer/src/components/Sidebar.tsx:100`), and there is no error boundary, so one such
-file took down the entire app. Measured in real Chrome with one bad file among eight runs:
+file took down the entire app. Measured in real Chrome with one bad file among eight runs
+(`.probe/viewer-boot.mjs` for the boot state, a click-through probe for the exception):
 
 | | before | after clicking the row |
 | --- | --- | --- |
@@ -1235,16 +1295,62 @@ loops, not `Math.min(...starts)`: reintroducing that `RangeError` inside the fun
 exists to survive bad traces would turn one malformed field into a crash on every large
 trace.
 
+**The boundary's actual limit (F4-R3).** `readableTrace` repairs the *fields* of a trace, not
+the *elements* of its spans array. A `spans` array containing `null` still throws inside it —
+`readableTrace({ id: "x", name: "x", spans: [null], startedAt: 1, endedAt: 2 })` → `Cannot read
+properties of null (reading 'start')` — because `source.spans` is cast to `Span[]` and each
+element's `start`/`end` is read without a per-element guard. The consequence is bounded and
+the viewer stays up: the server catches the throw and lists the file in `unreadable`, so a
+data dir containing such a file loads normally and shows every other run; the bad trace is
+*unopenable* (500), not app-blanking. That is narrower than this log and PR #7 first claimed
+when they called `readableTrace` "the single place a stored trace becomes drawable" — it
+makes a stored trace drawable for the shapes this iteration named (missing/null/partial
+`totals`, missing `source`, absent collections and labels) and deliberately fails closed on a
+malformed element rather than inventing a `Span`. The test named "survives the three shapes a
+broken file takes: null, array, string" covers a null *trace*, not a null *span*; the two
+should not be read as the same guarantee. Widening the boundary to drop non-object elements
+is a real, small follow-up and is not done here.
+
 **Arms.** Baseline: build 0, typecheck 0, tests exit 1 — 193 passed / 17 failed, the
 seventeen being exactly the declared-new tests (schema 11, server 6) failing by name.
 Current: **210 passed / 0 failed** (schema 68, arena 34, pi-trace 33, viewer 27, server 48),
 build and typecheck clean, gate exit 0.
+
+**One disclosure about the measurement dirs, added after the audit.** The two iterations were
+probed against different data directories, and the record did not say so. Iteration 19's figures
+were taken on a dir holding seven control traces only; `nototals.json` — the malformed file
+iteration 20 is about — did not exist yet, and was written there at 07:58 while probing this
+defect, which is after iteration 19 was committed at 07:50. Nothing was removed: the file simply
+postdates those probes. The iteration-19 before/after figures therefore describe a data dir with
+no malformed trace, while iteration 20's describe one containing it, so the two iterations'
+numbers are not one comparable series. That is worth stating rather than leaving for a reader to
+infer. The corrections above were measured on a clean copy (`/tmp/el-clean`) holding only the
+control traces, so they are like-for-like with each other; `elements.mjs` also moves the Chrome profile
+out of `/tmp` because the tmpfs there filled at 3.8 GB mid-audit and truncated a copy.
 
 Eighteen tests were written for this iteration and seventeen are declared as witnesses. The
 eighteenth — `reports no repairs for a complete run` — passes on the unmodified tree, because
 a raw served trace simply has no `repairs` field, so declaring it as a witness would inflate
 the baseline failure count with a test that never fails. It is kept in the suite as a guard
 against over-reporting repairs, and excluded from `new_test_ids`.
+
+### Which probe produced which figure
+
+The audit's F1-R3 was possible because the record did not say how each number was obtained; a
+reader could not tell a `getElementsByTagName` count from a CDP `Nodes` sample. The round-3
+probes and their cells:
+
+| probe | reads | cells in this log |
+| --- | --- | --- |
+| `.probe/elements.mjs` | `document.getElementsByTagName("*").length`, a TreeWalker total, `.timeline-row` count, `innerHTML.length`, on a settled page | the 14.1-elements/span column and the 987/955-element after-figures, 42 rows, ~69 KB of markup |
+| `.probe/browser-scale.mjs` | CDP `Performance.getMetrics` (`Nodes`, `JSHeapUsedSize`, `LayoutCount`, `TaskDuration`), drawn rows, `.timeline-scroll` geometry, per-step scroll frames | the 122 MB heap, opening times, `scrollHeight`/`clientHeight`; its `Nodes`/`peakNodes` fields are the counter F3-R3 corrected |
+| `.probe/scroll-compare.mjs` | rAF-to-rAF frame deltas on the `.timeline-scroll` (head) or `.timeline` (base) scroller, over six 600 px steps | the like-for-like pairs: ctl10k 58/56 ms base vs 12/17 ms head, ctl2k 39/29 ms vs 18/17 ms |
+| `.probe/eager-scroll.mjs` | the same deltas taken on the first frame after mount, then settled | the 210 ms first-scroll hitch on the 140k list vs 16–17 ms settled |
+| `.probe/render-cost.mjs`, `.probe/bench.render.tsx` | `react-dom/server` in the suite's module system, wall time and resident memory | 194 ms / 1.1 MB at 1,000 spans, 1,042 ms / 11.1 MB at 10,000, 17.7 s / 155 MB at 140,000 |
+| `.probe/viewer-boot.mjs` | `document.body.innerText.length`, sidebar titles, uncaught exceptions | the 4,329 → 0 body-text pair and the two exception strings |
+
+The `tmp/` probes are audit-response measurements; they are checked in beside the others so
+every corrected cell can be re-run rather than taken on trust.
 
 ## Round-3 summary (iterations 19–20)
 
