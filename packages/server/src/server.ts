@@ -179,7 +179,10 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
         sendJson(res, 400, { error: "invalid_trace", message: problem });
         return;
       }
-      await saveTrace(runsDir, withTotals(trace));
+      // Stored as sent. Repairing on the way out (readableTrace) is what makes a
+      // thin capture openable; materialising derived totals into the file would
+      // turn our arithmetic into the producer's apparent measurement forever.
+      await saveTrace(runsDir, trace);
       broadcast(clients, { type: "run_saved", runId: trace.id });
       sendJson(res, 201, { id: trace.id });
       return;
@@ -467,7 +470,7 @@ async function loadRun(runsDir: string, id: string): Promise<LoadResult> {
     return { problem: "unreadable", message: `could not read ${file}: ${(error as Error).message}` };
   }
   try {
-    return { trace: withTotals(JSON.parse(text) as Trace) };
+    return { trace: JSON.parse(text) as Trace };
   } catch (error) {
     return { problem: "unreadable", message: `could not parse ${file}: ${(error as Error).message}` };
   }
@@ -542,9 +545,6 @@ async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
  * a crash, not a cosmetic gap. Recomputing from the spans is what the field
  * means; a trace that already carries totals is returned untouched.
  */
-function withTotals(trace: Trace): Trace {
-  return trace.totals ? trace : refreshTrace(trace);
-}
 
 function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160);
