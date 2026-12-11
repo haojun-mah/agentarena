@@ -587,6 +587,33 @@ fn lenient_trace(mut value: Value) -> Option<Trace> {
     if !object.get("spans").is_some_and(Value::is_array) {
         return None;
     }
+    // The node server type-checks its body at compile time only, so at runtime it
+    // stores a span that omits `traceId` or `status` -- and the repo's own
+    // `packages/server/test/server.test.ts` POSTs exactly such a span. A strict
+    // `Trace` would answer `400` for a payload the sibling server writes, so fill
+    // in the five fields whose meaning is unambiguous from context first, and let
+    // serde reject only what is still genuinely unusable.
+    let trace_id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(spans) = object.get_mut("spans").and_then(Value::as_array_mut) {
+        for span in spans.iter_mut() {
+            let Some(span) = span.as_object_mut() else {
+                continue;
+            };
+            span.entry("traceId")
+                .or_insert_with(|| Value::String(trace_id.clone()));
+            span.entry("status")
+                .or_insert_with(|| Value::String("ok".into()));
+            span.entry("kind")
+                .or_insert_with(|| Value::String("custom".into()));
+            span.entry("name")
+                .or_insert_with(|| Value::String(String::new()));
+            span.entry("parentId").or_insert(Value::Null);
+        }
+    }
     let mut trace: Trace = serde_json::from_value(value).ok()?;
     if !had_totals {
         // Derived counts are cheap to recompute and better than zeros: the
@@ -1354,5 +1381,31 @@ mod tests {
         // ...while an absent body stays `{}`, which is what the node server
         // sends for an empty one.
         assert_eq!(serde_json::from_slice::<Value>(b"").ok(), None);
+    }
+
+    /// The node server checks `id` and `spans` at runtime and trusts everything
+    /// else, so a span without `traceId` or `status` is stored there -- and the
+    /// repo's own `packages/server/test/server.test.ts` POSTs exactly that shape.
+    /// Answering 400 for it made the two binaries disagree about the same file.
+    /// Accept it, and fill the fields whose value the trace already determines,
+    /// so the stored run is not a row of nulls.
+    #[test]
+    fn a_span_that_omits_trace_id_or_status_is_accepted_and_filled_in() {
+        let body = json!({
+            "id": "z3", "name": "x", "startedAt": 1_700_000_000_000_i64,
+            "spans": [{ "id": "s1", "kind": "llm", "name": "gpt",
+                        "start": 1_700_000_000_000_i64, "end": 1_700_000_000_100_i64 }],
+        });
+        let trace = lenient_trace(body).expect("accepted, as the node server does");
+        let span = trace.spans.first().expect("one span");
+        assert_eq!(span.trace_id, "z3", "the trace's own id");
+        assert_eq!(span.status, agentarena_core::model::SpanStatus::Ok);
+        assert_eq!(span.parent_id, None);
+        assert_eq!(span.end.unwrap() - span.start, 100);
+
+        // What is genuinely unusable still fails: no `spans` at all, or a span
+        // with no id to address it by.
+        assert!(lenient_trace(json!({ "id": "z4" })).is_none());
+        assert!(lenient_trace(json!({ "id": "z4", "spans": [{ "kind": "llm" }] })).is_none());
     }
 }
