@@ -135,14 +135,25 @@ pub fn serve(options: ServeOptions) -> std::io::Result<()> {
     let bind = format!("{}:{}", options.host, options.port);
     let server = Server::http(&bind)
         .map_err(|e| std::io::Error::other(format!("cannot bind {bind}: {e}")))?;
-    let events = Events::default();
-    let live: Arc<Mutex<HashMap<String, LiveRun>>> = Arc::new(Mutex::new(HashMap::new()));
 
     println!(
         "agentarena --serve on http://{bind}  (sessions {}, runs {})",
         options.sessions_root.display(),
         runs.display()
     );
+
+    serve_on(server, options)
+}
+
+/// The accept loop for an already-bound server.
+///
+/// Split out from [`serve`] so a test can bind port 0 and drive the real routes
+/// in-process: `agentarena emit` is a client of this surface, and asserting it
+/// against a mock would leave the one thing that matters -- that the two halves
+/// agree about the wire format -- untested.
+pub fn serve_on(server: Server, options: ServeOptions) -> std::io::Result<()> {
+    let events = Events::default();
+    let live: Arc<Mutex<HashMap<String, LiveRun>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let keep_alive = events.clone();
     thread::spawn(move || loop {
@@ -621,6 +632,40 @@ fn lenient_trace(mut value: Value) -> Option<Trace> {
                 .or_insert_with(|| Value::String(String::new()));
             span.entry("parentId").or_insert(Value::Null);
         }
+    }
+    // Presentation, not identity: the node server's `readableTrace` derives a
+    // missing name from the id and a missing `startedAt` from the earliest span,
+    // so a payload that carries neither is still a run there. A strict `Trace`
+    // here answered 400 for it, which is exactly the shape a minimal third-party
+    // recorder sends (`docs/TRACE-PROTOCOL.md` calls both fields optional).
+    // Derive the same two values the same way, and no others.
+    if !object
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty())
+    {
+        let fallback = object
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("untitled")
+            .to_string();
+        object.insert("name".to_string(), Value::String(fallback));
+    }
+    if !object
+        .get("startedAt")
+        .is_some_and(|start| start.as_i64().is_some())
+    {
+        let earliest = object
+            .get("spans")
+            .and_then(Value::as_array)
+            .and_then(|spans| {
+                spans
+                    .iter()
+                    .filter_map(|span| span.get("start").and_then(Value::as_i64))
+                    .min()
+            })
+            .unwrap_or(0);
+        object.insert("startedAt".to_string(), json!(earliest));
     }
     let mut trace: Trace = serde_json::from_value(value).ok()?;
     if !had_totals {
@@ -1328,6 +1373,32 @@ mod tests {
         assert_eq!(back.spans.len(), 1);
         assert_eq!(back.totals.span_count, 1, "totals are derived, not zeros");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `name` and `startedAt` are derived, not required: this is the payload a
+    /// one-line recorder sends (id + spans), and the node server serves it after
+    /// `readableTrace` repairs both fields. Refusing it made the Rust server the
+    /// only one a minimal push could not reach -- so accept it and derive the
+    /// same values, so the run is not a row of blanks.
+    #[test]
+    fn a_bare_id_and_spans_is_a_whole_enough_trace_to_store() {
+        let now = 1_700_000_000_000_i64;
+        let body = json!({
+            "id": "bare",
+            "spans": [{ "id": "s1", "kind": "tool", "name": "bash", "start": now, "end": now + 5 }],
+        });
+        assert_eq!(trace_problem(&body), None);
+        let trace = lenient_trace(body).expect("a bare trace is a trace");
+        assert_eq!(trace.name, "bare", "the name falls back to the id");
+        assert_eq!(trace.started_at, now, "startedAt comes from the first span");
+        assert_eq!(trace.ended_at, Some(now + 5));
+        assert_eq!(trace.totals.span_count, 1);
+
+        // With no spans there is no start to read, and epoch 0 is the node
+        // server's answer -- not a rejected run.
+        let empty = lenient_trace(json!({ "id": "empty", "spans": [] })).expect("still a trace");
+        assert_eq!(empty.started_at, 0);
+        assert_eq!(empty.name, "empty");
     }
 
     /// The two rejections the node server words, in the same order.
