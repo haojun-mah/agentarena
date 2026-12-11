@@ -219,9 +219,19 @@ export function adaptSession(raw: RawSession, options: AdapterOptions = {}): Ada
           const toolName = message.toolName ?? "tool";
           const callId = message.toolCallId ?? undefined;
           const owner = callId ? toolCallOwners.get(callId) : undefined;
-          // A tool runs after its assistant message was issued; message.timestamp
-          // is that request instant, which is the earliest defensible start.
-          const startAt = owner ? (owner.message.timestamp ?? entryTimestamp) : entryTimestamp;
+          // A toolResult carries its own `durationMs` -- how long the tool
+          // actually ran -- so the span can be placed by working back from the
+          // result. The old fallback (the owning assistant message's request
+          // instant) gave a tool span the model's whole generation time on top:
+          // every tool span of a real 1,019-tool session overlapped its llm
+          // parent, and the median tool read 5.7s for a 51ms tool. The fallback
+          // stays for files recorded before the field existed.
+          const declaredMs = typeof message.durationMs === "number" && message.durationMs >= 0
+            ? message.durationMs
+            : undefined;
+          const startAt = declaredMs !== undefined
+            ? entryTimestamp - declaredMs
+            : owner ? (owner.message.timestamp ?? entryTimestamp) : entryTimestamp;
           const span: Span = {
             id: spanIdFor(entry, traceIdValue, "tool"),
             traceId: traceIdValue,
@@ -239,6 +249,9 @@ export function adaptSession(raw: RawSession, options: AdapterOptions = {}): Ada
               input: truncateJson(owner?.args),
               resultDetails: summarizeDetails(message.details),
               resultBytes: byteLengthOf(message.content),
+              // Keep the declared duration next to the derived width so a reader
+              // can tell a measured span from an estimated one.
+              ...(declaredMs !== undefined ? { durationMs: declaredMs } : {}),
             },
             content: toContent(message.content),
           };
