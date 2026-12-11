@@ -4,7 +4,8 @@
     "noEmit": true,
     "rootDir": "../..",
     "paths": {
-      "@agentarena/schema": ["../schema/src/index.ts"]
+      "@agentarena/schema": ["../schema/src/index.ts"],
+      "@agentarena/arena": ["./src/index.ts"]
     }
   }
 }
