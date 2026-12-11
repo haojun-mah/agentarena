@@ -126,7 +126,7 @@ export interface TraceSource {
    * accepted and carried through verbatim, so a third-party harness is not
    * second-class. Consumers that care (the sidebar, the top bar) only ever
    * print it, so an unfamiliar value is a label, not a crash. Keep this list in
-   * sync with `KNOWN_HARNESSES` in `agentarena-core/src/model.rs` — the Rust
+   * sync with `Harness::KNOWN` in `agentarena-core/src/model.rs` — the Rust
    * server reads the same field and must accept what this writes.
    */
   harness: KnownHarness | (string & {});
@@ -163,8 +163,14 @@ export function isHarnessName(value: unknown): value is string {
   return /^[\w.:-]+$/.test(value);
 }
 
-/** The harness a trace declares, or `unknown` when it declares nothing usable. */
-export function harnessName(value: unknown): KnownHarness | string {
+/**
+ * The harness a trace declares, or `unknown` when it declares nothing usable.
+ *
+ * Returns `string`, not `KnownHarness`: `KnownHarness | string` would collapse to
+ * `string` anyway, and pretending otherwise makes the signature lie about what a
+ * caller can rely on.
+ */
+export function harnessName(value: unknown): string {
   return isHarnessName(value) ? value : "unknown";
 }
 

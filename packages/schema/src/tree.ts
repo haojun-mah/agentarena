@@ -475,7 +475,7 @@ export function readableTrace(raw: unknown): { trace: Trace; repairs: TraceRepai
   }
   const traceSource = {
     ...(rawSource ?? {}),
-    harness: harnessName(harness) as Trace["source"]["harness"],
+    harness: harnessName(harness),
   };
 
   const name = typeof source.name === "string" && source.name.length > 0 ? source.name : null;
