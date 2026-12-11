@@ -279,10 +279,18 @@ fn route(
             }
         }
 
-        ("GET", "/api/runs") => (
-            200,
-            json!({ "runs": list_runs(&runs_dir(&options.data_dir)) }),
-        ),
+        ("GET", "/api/runs") => {
+            // Skipping an unparseable file silently is how a run disappears from
+            // the sidebar with no explanation: the file is there, the list is
+            // shorter, and nothing says why. The node server names it, so this
+            // does too, and the key is absent when there is nothing to report.
+            let (runs, unreadable) = list_runs(&runs_dir(&options.data_dir));
+            let mut body = json!({ "runs": runs });
+            if !unreadable.is_empty() {
+                body["unreadable"] = Value::Array(unreadable);
+            }
+            (200, body)
+        }
 
         ("POST", "/api/runs") => {
             // The node server stores any body whose `id` is storable and whose
@@ -734,26 +742,45 @@ fn trace_problem(value: &Value) -> Option<String> {
     }
 }
 
-fn list_runs(dir: &Path) -> Vec<Value> {
+/// Runs in `dir`, newest first, plus every file that could not be read.
+///
+/// The second list is the point: a `.json` file sitting in `runs/` that will not
+/// parse is a fact an operator needs, and `continue` is the one response that
+/// hides it. Mirrors the node server's `{runs, unreadable}`.
+fn list_runs(dir: &Path) -> (Vec<Value>, Vec<Value>) {
     let mut out: Vec<Value> = Vec::new();
+    let mut unreadable: Vec<Value> = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
-        return out;
+        return (out, unreadable);
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                unreadable.push(json!({ "file": name, "message": format!("{name}: {error}") }));
+                continue;
+            }
         };
         let Some(trace) = parse_trace_lenient(&text) else {
+            unreadable.push(json!({
+                "file": name,
+                "message": format!("{name}: not a trace (no id, or spans is not an array)"),
+            }));
             continue;
         };
         out.push(json!(trace.summary()));
     }
     out.sort_by_key(|run| std::cmp::Reverse(run["startedAt"].as_i64().unwrap_or(0)));
-    out
+    (out, unreadable)
 }
 
 fn load_run(dir: &Path, id: &str) -> Option<Trace> {
@@ -1122,7 +1149,8 @@ mod tests {
         save_trace(&dir, &trace).unwrap();
         let loaded = load_run(&dir, "run_1").expect("saved run loads");
         assert_eq!(loaded.name, "demo");
-        let listed = list_runs(&dir);
+        let (listed, unreadable) = list_runs(&dir);
+        assert!(unreadable.is_empty(), "both files parse");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], "run_1");
         assert_eq!(listed[0]["harness"], "arena");
@@ -1131,8 +1159,39 @@ mod tests {
         trace.id = "run_2".to_string();
         trace.started_at = 5_000;
         save_trace(&dir, &trace).unwrap();
-        let listed = list_runs(&dir);
+        let (listed, _) = list_runs(&dir);
         assert_eq!(listed[0]["id"], "run_2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The file is there and the list is shorter: the one combination an
+    /// operator cannot diagnose. The node server names the file; so does this.
+    #[test]
+    fn an_unparseable_run_file_is_named_instead_of_vanishing_from_the_list() {
+        let dir = std::env::temp_dir().join(format!("aa-unread-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("good.json"),
+            json!({
+                "id": "good", "name": "ok", "startedAt": 2_000,
+                "spans": [span_json("s1", 2_000)]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("torn.json"), "{\"id\": \"torn\", \"span").unwrap();
+
+        let (runs, unreadable) = list_runs(&dir);
+        assert_eq!(runs.len(), 1, "the good run is still listed");
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0]["file"], "torn.json");
+        assert!(
+            unreadable[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("torn.json: "),
+            "the message names the file, not just the error"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1235,8 +1294,12 @@ mod tests {
             "spans": [span_json("s1", 1_000)]
         });
         fs::write(dir.join("thin.json"), thin.to_string()).unwrap();
-        let listed = list_runs(&dir);
-        assert_eq!(listed.len(), 1, "a thin trace is a run, not a parse error");
+        let (listed, unreadable) = list_runs(&dir);
+        assert!(
+            unreadable.is_empty(),
+            "a thin trace is a run, not a parse error"
+        );
+        assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["harness"], "unknown");
         let loaded = load_run(&dir, "thin").expect("thin trace loads");
         assert_eq!(loaded.spans.len(), 1);
