@@ -604,6 +604,35 @@ describe("a stored run is served as a trace the viewer can draw", () => {
     expect(body.trace.source.harness).toBe("unknown");
   });
 
+  it("carries an unfamiliar harness name through the store and back", async () => {
+    // The field that says which harness wrote a trace is the last one that
+    // should need a server release to use: `claude-trace` posts "claude-code",
+    // and this used to be the one value the pipeline would not carry — the node
+    // server kept it, `GET /api/runs` listed it, but the Rust server refused the
+    // same payload with 400, so the two disagreed about which traces exist.
+    const body = { ...full("thirdparty"), source: { harness: "claude-code" } };
+    expect((await json("/api/runs", put(body))).status).toBe(201);
+
+    const listed = await json("/api/runs");
+    const run = listed.body.runs.find((r: { id: string }) => r.id === "thirdparty");
+    expect(run.harness).toBe("claude-code");
+
+    const detail = await json("/api/runs/thirdparty");
+    expect(detail.body.trace.source.harness).toBe("claude-code");
+    expect(detail.body.trace.issues).toEqual([]);
+  });
+
+  it("stores a trace whose harness is not a usable label, as unknown", async () => {
+    // A bad label must not cost a session its spans; nothing else about the
+    // trace is repaired just because this field was.
+    const body = { ...full("badlabel"), source: { harness: "two words", file: "/tmp/a.jsonl" } };
+    expect((await json("/api/runs", put(body))).status).toBe(201);
+
+    const detail = await json("/api/runs/badlabel");
+    expect(detail.body.trace.source.harness).toBe("unknown");
+    expect(detail.body.trace.source.file).toBe("/tmp/a.jsonl");
+  });
+
   it("names what it had to repair instead of silently cleaning the trace", async () => {
     // A file that stored no totals is a fact about the producer. Serving a
     // repaired trace is right; hiding the repair is not, because the operator's
