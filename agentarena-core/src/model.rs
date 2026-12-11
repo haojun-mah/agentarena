@@ -367,7 +367,7 @@ impl<'de> Deserialize<'de> for Harness {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceSource {
     /// Which harness or system produced this trace.
@@ -386,11 +386,8 @@ pub struct TraceSource {
     pub session_id: Option<String>,
 }
 
-impl Default for TraceSource {
-    fn default() -> Self {
-        TraceSource { harness: Harness::unknown(), file: None, session_id: None }
-    }
-}
+// `TraceSource` now derives `Default` (above): with `Harness: Default` every
+// field's default is what a trace with no declared source should have.
 
 /// Rolled-up counters, computed by [`crate::tree::compute_totals`].
 #[derive(Debug, Clone, Default, Copy, PartialEq, Serialize, Deserialize)]
