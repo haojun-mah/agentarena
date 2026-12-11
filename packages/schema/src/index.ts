@@ -2,6 +2,7 @@ export * from "./types.js";
 export * from "./ids.js";
 export * from "./tree.js";
 export * from "./turns.js";
+export type { TraceRepair } from "./tree.js";
 export {
   MAX_LOOP_PASSES,
   SPEC_NODE_KINDS,

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { Span, Trace } from "@agentarena/schema";
-import { refreshTrace, SPAN_KINDS, SPAN_STATUSES, validateSpans } from "@agentarena/schema";
+import { readableTrace, refreshTrace, SPAN_KINDS, SPAN_STATUSES, validateSpans } from "@agentarena/schema";
 import { listSessionFiles, loadSessionTrace, newestSessionFile } from "@agentarena/pi-trace";
 
 /**
@@ -179,7 +179,10 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
         sendJson(res, 400, { error: "invalid_trace", message: problem });
         return;
       }
-      await saveTrace(runsDir, withTotals(trace));
+      // Stored as sent. Repairing on the way out (readableTrace) is what makes a
+      // thin capture openable; materialising derived totals into the file would
+      // turn our arithmetic into the producer's apparent measurement forever.
+      await saveTrace(runsDir, trace);
       broadcast(clients, { type: "run_saved", runId: trace.id });
       sendJson(res, 201, { id: trace.id });
       return;
@@ -200,7 +203,11 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
         sendJson(res, 500, { error: "run_unreadable", id, message: loaded.message });
         return;
       }
-      sendJson(res, 200, { trace: loaded.trace });
+      const { trace, repairs } = readableTrace(loaded.trace);
+      // Name what had to be repaired rather than serving a silently cleaned
+      // trace: a run that stored no totals is a fact about the producer, and an
+      // operator hunting a broken capture needs to see it.
+      sendJson(res, 200, { trace, ...(repairs.length ? { repairs } : {}) });
       return;
     }
     if (runMatch && req.method === "DELETE") {
@@ -413,11 +420,15 @@ async function listRuns(runsDir: string): Promise<{ runs: RunSummary[]; unreadab
     if (!file.endsWith(".json")) continue;
     try {
       const text = await readFile(join(runsDir, file), "utf8");
-      const trace = withTotals(JSON.parse(text) as Trace);
+      // Every field of the summary goes through the same boundary the run
+      // endpoint uses. Reading `trace.id`/`name`/`startedAt` off the raw JSON was
+      // the same mistake as reading its `totals`: the type says they are there,
+      // nothing enforced it, and the sidebar formats all of them.
+      const { trace } = readableTrace(JSON.parse(text));
       summaries.push({
         id: trace.id,
         name: trace.name,
-        harness: trace.source?.harness ?? "unknown",
+        harness: trace.source.harness,
         startedAt: trace.startedAt,
         endedAt: trace.endedAt,
         totals: trace.totals,
@@ -459,7 +470,7 @@ async function loadRun(runsDir: string, id: string): Promise<LoadResult> {
     return { problem: "unreadable", message: `could not read ${file}: ${(error as Error).message}` };
   }
   try {
-    return { trace: withTotals(JSON.parse(text) as Trace) };
+    return { trace: JSON.parse(text) as Trace };
   } catch (error) {
     return { problem: "unreadable", message: `could not parse ${file}: ${(error as Error).message}` };
   }
@@ -534,9 +545,6 @@ async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
  * a crash, not a cosmetic gap. Recomputing from the spans is what the field
  * means; a trace that already carries totals is returned untouched.
  */
-function withTotals(trace: Trace): Trace {
-  return trace.totals ? trace : refreshTrace(trace);
-}
 
 function safeName(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160);
