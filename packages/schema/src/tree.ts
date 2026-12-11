@@ -22,7 +22,16 @@ export interface SpanNode {
   depth: number;
 }
 
-/** Build the forest. Roots are spans whose parent is null or missing. */
+/**
+ * Build the forest. Roots are spans whose parent is null or missing.
+ *
+ * Both passes are iterative. A trace can be a near-linear chain — a pi session
+ * puts every entry under the previous one, so depth grows with run length — and
+ * a recursive sort assigned one stack frame per level, which throws
+ * `RangeError: Maximum call stack size exceeded` around 6k spans, in the very
+ * route that serves the trace to the viewer. The explicit stack below has the
+ * same order guarantee (children sorted by start, then id) with no depth limit.
+ */
 export function buildForest(spans: readonly Span[]): SpanNode[] {
   const byId = new Map<string, SpanNode>();
   for (const span of spans) {
@@ -37,28 +46,61 @@ export function buildForest(spans: readonly Span[]): SpanNode[] {
     else roots.push(node);
   }
 
-  const sortRec = (nodes: SpanNode[], depth: number) => {
-    nodes.sort((a, b) => a.span.start - b.span.start || a.span.id.localeCompare(b.span.id));
-    for (const node of nodes) {
-      node.depth = depth;
-      sortRec(node.children, depth + 1);
-    }
-  };
-  sortRec(roots, 0);
+  const byStart = (a: SpanNode, b: SpanNode) =>
+    a.span.start - b.span.start || a.span.id.localeCompare(b.span.id);
+  // Work list of (node, depth) pairs; each pop sorts one node's children and
+  // queues them, so every node is visited exactly once and no frame recurses.
+  const pending: Array<readonly [SpanNode, number]> = roots.map((node) => [node, 0] as const);
+  while (pending.length > 0) {
+    const [node, depth] = pending.pop()!;
+    node.depth = depth;
+    node.children.sort(byStart);
+    for (const child of node.children) pending.push([child, depth + 1] as const);
+  }
+  roots.sort(byStart);
   return roots;
 }
 
-/** Depth-first flatten, in start-time order. */
+/** Depth-first flatten, in start-time order. Iterative for the same reason. */
 export function flattenForest(forest: readonly SpanNode[]): SpanNode[] {
   const out: SpanNode[] = [];
-  const walk = (nodes: readonly SpanNode[]) => {
-    for (const node of nodes) {
-      out.push(node);
-      walk(node.children);
-    }
-  };
-  walk(forest);
+  const stack: SpanNode[] = [];
+  // Push in reverse so the first queued root (and first child) pops first.
+  for (let i = forest.length - 1; i >= 0; i -= 1) stack.push(forest[i]!);
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    out.push(node);
+    for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
+  }
   return out;
+}
+
+/**
+ * The `[earliest start, latest end]` extent of a span list, or `null` if empty.
+ *
+ * This is the timeline's horizontal axis, and it has to be a loop rather than
+ * `Math.min(...starts)`: a spread argument list is capped by the engine's stack,
+ * so a trace of ~130k spans threw `RangeError: Maximum call stack size exceeded`
+ * before the timeline could draw — and the timeline is the default view above
+ * `LARGE_TRACE_SPANS`, with no error boundary to catch it. The server admits far
+ * more than that: `MAX_BODY_BYTES` is 32 MiB, and a span is a few hundred bytes.
+ *
+ * Open spans (`end === null`) are measured to `openEnd`, so a still-running span
+ * does not collapse the axis back to the last closed one.
+ */
+export function spanExtent(
+  spans: readonly Span[],
+  openEnd: number,
+): { min: number; max: number } | null {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const span of spans) {
+    if (span.start < min) min = span.start;
+    const end = span.end === null ? openEnd : span.end;
+    if (end > max) max = end;
+  }
+  if (!Number.isFinite(min)) return null;
+  return { min, max };
 }
 
 export interface TimelineRow {
@@ -237,30 +279,32 @@ export function validateSpans(spans: readonly Span[]): { spans: Span[]; issues: 
 function findCycle(spans: readonly Span[]): string[] | null {
   const byId = new Map(spans.map((s) => [s.id, s]));
   const state = new Map<string, 0 | 1 | 2>();
-  const stack: string[] = [];
+  const indexInStack = new Map<string, number>();
 
-  const visit = (id: string): string[] | null => {
-    const s = state.get(id) ?? 0;
-    if (s === 2) return null;
-    if (s === 1) {
-      const at = stack.indexOf(id);
-      return [...stack.slice(at), id];
-    }
-    state.set(id, 1);
-    stack.push(id);
-    const span = byId.get(id);
-    if (span && span.parentId !== null) {
-      const found = visit(span.parentId);
-      if (found) return found;
-    }
-    stack.pop();
-    state.set(id, 2);
-    return null;
-  };
-
+  // Iterative so a deep chain cannot overflow the call stack: the walk follows
+  // each span to its parent, and an exported trace can arrive deepest-first (the
+  // adapter emits oldest-first, but nothing guarantees the order of a file that
+  // was reshaped by another tool). `path` is the walk's own visited list, which
+  // is all `stack.slice(at)` needed; `indexInStack` makes that a map lookup
+  // instead of an O(depth) scan per reported cycle.
   for (const span of spans) {
-    const found = visit(span.id);
-    if (found) return found;
+    if ((state.get(span.id) ?? 0) === 2) continue;
+    const path: string[] = [];
+    let cursor: string | null = span.id;
+    while (cursor !== null && (state.get(cursor) ?? 0) !== 2) {
+      const at = indexInStack.get(cursor);
+      if (at !== undefined) {
+        return [...path.slice(at), cursor];
+      }
+      state.set(cursor, 1);
+      indexInStack.set(cursor, path.length);
+      path.push(cursor);
+      cursor = byId.get(cursor)?.parentId ?? null;
+    }
+    for (const id of path) {
+      state.set(id, 2);
+      indexInStack.delete(id);
+    }
   }
   return null;
 }
