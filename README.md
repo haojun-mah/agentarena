@@ -133,7 +133,7 @@ a pi-shaped accident. It polls, adapts incrementally, and pushes whole traces to
 `POST /api/runs`, so nothing in the server or the viewer changed to support it:
 
 ```bash
-node packages/claude-trace/dist/cli.js ls    --root ~/.claude/projects
+node packages/claude-trace/dist/cli.js list  --root ~/.claude/projects   # what is on disk
 node packages/claude-trace/dist/cli.js show  --root ~/.claude/projects   # newest session
 node packages/claude-trace/dist/cli.js watch --root ~/.claude/projects   # push to :4477
 ```
