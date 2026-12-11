@@ -189,13 +189,17 @@ the first formula:
    as generation time — the exact bug the pi adapter's comment documents for
    tool spans. The step now ends when its last block was written; the turn's width
    covers the waiting.
-2. **A gap after an interrupt is not latency.** One sample had a 3056s "request" —
-   51 minutes — because the parent of the next assistant record was an interrupt
-   notice, and the user simply walked away. The walk now reports *what it anchored
-   on*, and anything that is not a prompt or a tool result keeps the anchor but is
-   labelled (`startAnchor`) so a reader can tell measured latency from a lower
-   bound. The prompt-anchored steps in that file median 9.4s; the tool-result ones
-   median 8.8s; the two interrupt-anchored ones are point spans.
+2. **A gap after an interrupt is not latency.** The first version produced a
+   3056s "request" — 51 minutes — because the parent of the next record was an
+   interrupt notice (06:06:19) and the human simply walked away; the transcript's
+   answer to that record is a `<synthetic>` "No response requested." written at
+   06:57:15. Two such records exist in the sample (3056.1s and 38.0s), and both
+   are now zero-width `synthetic error` spans with `startAnchor: "none"` — they are
+   not model work, so they must not be timed as if they were. For everything else
+   the walk records *what it anchored on* (`startAnchor`), so a reader can tell a
+   measurement from a lower bound. In that file: 8 prompt-anchored steps (median
+   8.0s), 59 tool-result-anchored (median 8.8s), 2 synthetic. Across the three real
+   sessions, 67 anchored steps span 1.9s–111.6s, median 8.8s.
 
 3. **A tool call starts at its own block's record.** A message's blocks are
    separate records, and one message can issue two calls half a second apart
@@ -247,9 +251,10 @@ the error total with a deliberate choice.
 
 The CLI writes an interrupt as a `user` record whose content is a text block
 starting `[Request interrupted by user`. Two forms occur (`…]`, seen 1×, and
-`… for tool use]`, seen 2×), and they arrive **minutes** after the message they
-cancelled (18 and 51 minutes after the prompt in the two samples) — so they are deliberately *not* treated
-as prompts:
+`… for tool use]`, seen 2×). They arrive **minutes** after the message they
+cancelled — in the two samples, 19.8 and 57.7 minutes after their turn's prompt,
+because the human left and came back — so they are deliberately *not* treated as
+prompts:
 
 - the span gets `role: "interrupt"`, which keeps it out of the turn-opening rule
   (only `role: "user"` opens a turn);
@@ -375,8 +380,9 @@ is exactly the shape that made the slash-command bug obvious.
 
 - 69 steps from 249 assistant records: 3.6 records per message, which is the
   block-per-record split being grouped correctly.
-- 61 tool spans, 58 with results and 3 closed by an interrupt or left running with
-  a `missing-timestamp` issue.
+- 61 tool spans, **every one** with a result record: 57 `ok`, 2 `error` (the tool
+  failed), 2 `cancelled` (the human declined it). No `missing-timestamp` issue —
+  that path exists for a transcript cut mid-call, which none of the samples is.
 - `busyMs` 5458.9s against `durationMs` 10018.8s: the difference is the human
   thinking between prompts, which is the point of the union rule.
 
