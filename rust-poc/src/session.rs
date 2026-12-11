@@ -66,8 +66,12 @@ impl Entry {
     /// falling back to the two-clock derivation the TypeScript adapter uses.
     pub fn span_ms(&self) -> Option<i64> {
         self.duration_ms.or_else(|| {
+            // `checked_sub`: a bad line can set `ts` to 0 (an unparsable entry
+            // timestamp defaults) and `msg_ts` to i64::MIN, and the plain
+            // subtraction panics in a debug build before `.filter` ever runs.
+            // Release builds wrap and then report a nonsense duration.
             self.msg_ts
-                .map(|m| self.ts - m)
+                .and_then(|m| self.ts.checked_sub(m))
                 .filter(|d| *d >= 0 && *d < 86_400_000)
         })
     }
@@ -96,11 +100,39 @@ pub struct Session {
     pub totals: Totals,
     pub offset: u64,
     pending: Vec<u8>,
+    /// `(dev, ino)` of the file the current `offset` was read from. Length and
+    /// mtime alone cannot tell a rotation from an append: a new file larger than
+    /// the old offset resumes mid-line and silently drops entries, and a
+    /// same-length rewrite leaves a stale entry in memory. A changed identity is
+    /// the only signal that the bytes at `offset` are not ours.
+    identity: Option<(u64, u64)>,
+    /// The last complete line consumed, for `read_last_line` comparisons.
+    last_line: Vec<u8>,
     pub mtime: SystemTime,
     pub bad_lines: u32,
     pub lines: u32,
     pub model: Option<String>,
 }
+
+/// `(dev, ino)` on unix; `None` where the platform has no such identity, which
+/// leaves the length/mtime checks as the only guard (the previous behaviour).
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// How far back `read_last_line` looks for the start of a line. A witness longer
+/// than this compares the line's tail, which is still enough to tell one file's
+/// last line from another's.
+const LAST_LINE_WITNESS: usize = 8192;
 
 impl Session {
     pub fn file_name_of(path: &Path) -> String {
@@ -113,7 +145,14 @@ impl Session {
     /// distinguishes two sessions started in the same minute.
     pub fn short_id(&self) -> String {
         let id = self.id.rsplit('-').next().unwrap_or(&self.id);
-        let tail: String = id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+        let tail: String = id
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         if tail.is_empty() {
             self.file_name.chars().take(6).collect()
         } else {
@@ -176,6 +215,8 @@ impl Session {
             totals: Totals::default(),
             offset: 0,
             pending: Vec::new(),
+            identity: None,
+            last_line: Vec::new(),
             mtime: SystemTime::UNIX_EPOCH,
             bad_lines: 0,
             lines: 0,
@@ -191,6 +232,8 @@ impl Session {
         self.totals = Totals::default();
         self.offset = 0;
         self.pending.clear();
+        self.identity = None;
+        self.last_line.clear();
         self.bad_lines = 0;
         self.lines = 0;
     }
@@ -208,15 +251,41 @@ impl Session {
         };
         let len = meta.len();
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let identity = file_identity(&meta);
         // Bytes already held in `pending` are past `offset` but not consumed, so
         // the read position is offset + pending. Getting this wrong re-reads the
         // unfinished tail and duplicates the line when it finally completes.
         let consumed_at = self.offset + self.pending.len() as u64;
-        if len < consumed_at {
-            // A session file shrank: someone rewrote or rotated it.
+        // A different file (rotation, rename, `cp` over) invalidates `offset`
+        // entirely, whether it shrank or not: a larger replacement resumes at a
+        // byte that is not a line boundary and drops the entries before it.
+        let rotated = matches!((self.identity, identity), (Some(seen), Some(now)) if seen != now);
+        if rotated || len < consumed_at {
             self.reset();
         }
-        if len == self.offset + self.pending.len() as u64 {
+        // Same length, but the mtime moved: an append always grows the file, so a
+        // rewrite in place (editor, `sed -i`, `cp` over) landed at the exact same
+        // size. Without this the stale entries stay in memory.
+        let same_length = len == self.offset + self.pending.len() as u64;
+        let rewritten = same_length && self.lines > 0 && mtime != self.mtime;
+        // A truncate-then-regrow past the old offset keeps the inode and leaves
+        // `len` larger than what was consumed, which looks exactly like an append.
+        // Neither the byte before `offset` nor a fixed-size window ending there
+        // tells them apart -- session lines are templated, so their tails
+        // coincide. Re-reading the last complete line does, and it costs one line
+        // per refresh.
+        let spliced = !same_length
+            && !self.last_line.is_empty()
+            && self.read_last_line().as_deref() != Some(self.last_line.as_slice());
+        if rewritten || spliced {
+            self.reset();
+        }
+        // Record the identity of the file we are about to read from, after any
+        // reset, so the next refresh compares against this one.
+        if let Some(now) = identity {
+            self.identity = Some(now);
+        }
+        if same_length && !rewritten {
             self.mtime = mtime;
             return 0;
         }
@@ -225,7 +294,10 @@ impl Session {
             Ok(f) => f,
             Err(_) => return 0,
         };
-        if file.seek(SeekFrom::Start(self.offset + self.pending.len() as u64)).is_err() {
+        if file
+            .seek(SeekFrom::Start(self.offset + self.pending.len() as u64))
+            .is_err()
+        {
             return 0;
         }
         let mut buf = Vec::new();
@@ -251,13 +323,52 @@ impl Session {
         }
         self.pending.drain(..consumed);
         self.offset += consumed as u64;
+        // Remember what we consumed, so a regrown file can be told from an append.
+        if let Some(line) = self.read_last_line() {
+            self.last_line = line;
+        }
         self.mtime = mtime;
         self.entries.len() - start
     }
 
+    /// The complete line that ends just before `offset`, if it can be read.
+    ///
+    /// A truncate-then-regrow past `offset` on the same inode looks exactly like
+    /// an append: same identity, a longer file, a newer mtime. Neither the byte
+    /// before `offset` nor a fixed-size window ending there distinguishes them --
+    /// session lines are templated and their tails coincide. The last complete
+    /// line does distinguish them, and reading it costs one line per refresh.
+    fn read_last_line(&self) -> Option<Vec<u8>> {
+        if self.offset == 0 {
+            return None;
+        }
+        let start = self.offset.saturating_sub(LAST_LINE_WITNESS as u64);
+        let mut file = File::open(&self.path).ok()?;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        file.take(self.offset - start).read_to_end(&mut buf).ok()?;
+        // `offset` sits just past the newline that ended the line, so drop that
+        // newline and take what follows the one before it.
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        let from = buf.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+        Some(buf[from..].to_vec())
+    }
+
     fn ingest_line(&mut self, line: &[u8]) {
         self.lines += 1;
-        let text = String::from_utf8_lossy(line);
+        // A stray byte inside a JSON string is replaced by U+FFFD by
+        // `from_utf8_lossy`, and the line then parses *successfully* with mangled
+        // content -- silently, because `bad_lines` never moves. A line that is not
+        // UTF-8 is a bad line, the same as one that is not JSON.
+        let text = match std::str::from_utf8(line) {
+            Ok(text) => text,
+            Err(_) => {
+                self.bad_lines += 1;
+                return;
+            }
+        };
         let value: Value = match serde_json::from_str(text.trim()) {
             Ok(v) => v,
             Err(_) => {
@@ -274,7 +385,11 @@ impl Session {
             if let Some(id) = v.get("id").and_then(Value::as_str) {
                 self.id = id.to_string();
             }
-            self.cwd = v.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
+            self.cwd = v
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             self.version = v.get("version").and_then(Value::as_u64);
             return;
         }
@@ -289,7 +404,10 @@ impl Session {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}@{}", entry_type, ts));
-        let parent = v.get("parentId").and_then(Value::as_str).map(str::to_string);
+        let parent = v
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
 
         let mut entry = Entry {
             id: id.clone(),
@@ -316,7 +434,10 @@ impl Session {
         if let Some(message) = v.get("message") {
             entry.msg_ts = message.get("timestamp").and_then(Value::as_i64);
             entry.duration_ms = message.get("durationMs").and_then(Value::as_i64);
-            let role = message.get("role").and_then(Value::as_str).unwrap_or("other");
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("other");
             entry.role = match role {
                 "user" => Role::User,
                 "assistant" => Role::Assistant,
@@ -337,9 +458,18 @@ impl Session {
             if let Some(m) = &entry.model {
                 self.model = Some(m.clone());
             }
-            entry.stop = message.get("stopReason").and_then(Value::as_str).map(str::to_string);
-            entry.tool = message.get("toolName").and_then(Value::as_str).map(str::to_string);
-            entry.is_error = message.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            entry.stop = message
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            entry.tool = message
+                .get("toolName")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            entry.is_error = message
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(usage) = message.get("usage") {
                 let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
                 let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
@@ -456,10 +586,7 @@ fn read_blocks(message: &Value, entry: &mut Entry) {
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_string();
-                let args = block
-                    .get("arguments")
-                    .map(preview_args)
-                    .unwrap_or_default();
+                let args = block.get("arguments").map(preview_args).unwrap_or_default();
                 entry.tool_calls.push(ToolCall { name, args });
             }
             "image" => entry.images += 1,
@@ -516,7 +643,10 @@ fn summarize(entry: &Entry) -> String {
 }
 
 pub fn first_line(s: &str) -> Option<String> {
-    s.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
 }
 
 pub fn clip(s: &str, max: usize) -> String {
@@ -580,7 +710,7 @@ impl Store {
             changed = true;
         }
         if changed {
-            self.sessions.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+            self.sessions.sort_by_key(|session| session.mtime);
         }
         changed
     }
