@@ -8,7 +8,7 @@ a harness whose session format nobody in this repo designed.
 Everything below was verified against the 14 real transcripts in
 `~/.claude/projects` on the machine this was written on (three project
 directories, two of them with transcripts; ~1.2MB of JSONL; 249 assistant records,
-141 user records of which 37 are prompts, 101 tool results and 3 interrupts). Where the doc states a count, it is
+141 user records: 24 prompts, 13 CLI plumbing records, 101 tool results, 3 interrupts). Where the doc states a count, it is
 the count in those files, not an estimate from documentation.
 
 ---
@@ -59,7 +59,7 @@ Record types present (counts across the 14 files):
 | `type` | count | meaning |
 | --- | --- | --- |
 | `assistant` | 249 | **one content block per record** (see §3) |
-| `user` | 141 | 37 prompts, 101 tool results, 3 interrupt notices |
+| `user` | 141 | 37 plain-string (24 prompts + 13 CLI plumbing), 101 tool results, 3 interrupt notices |
 | `last-prompt` | 44 | bookkeeping: newest prompt + leaf uuid |
 | `file-history-snapshot` | 34 | bookkeeping: file checkpoint metadata |
 | `mode` / `permission-mode` | 30 each | bookkeeping: UI mode changes |
@@ -102,23 +102,26 @@ A prompt is a `type:"user"` record whose `message.content` is a **plain string**
 and which is not CLI plumbing. The string test alone is not enough: of 37
 string-content user records in the samples, **13 are the CLI talking to itself** —
 `<command-name>/model</command-name>`, `<local-command-stdout>`, `<bash-input>`,
-`<bash-stdout>`. A first version of this adapter took them for prompts and
-invented user turns whose text was a shell command; they are now notices carrying
-`attributes.plumbing: true`, and only a plain-string record that does not start
-with a known plumbing element opens a turn. (Angle brackets inside a real prompt
+`<bash-stdout>`. So 37 is not the prompt count: **24 prompts + 13 plumbing.** The
+three multi-turn samples in §6 hold 8, 4 and 1 real prompts, and the 11 one-shot
+sessions hold one each — 24 in total, which is the check that the classifier is
+right rather than merely plausible. A first version of this adapter took the
+plumbing for prompts and invented user turns whose text was a shell command; they
+are now notices carrying `attributes.plumbing: true`, and only a plain-string
+record that does not start with a known plumbing element opens a turn. (Angle brackets inside a real prompt
 are fine — the test is on exact element names at the start of the message.)
 
 | agentarena | Claude Code |
 | --- | --- |
 | `span.id` | `stableId(traceId, "turn", promptId)` |
 | `start` | record `timestamp` |
-| `attributes.promptId` | `promptId` (present on 37/37 prompt records) |
+| `attributes.promptId` | `promptId` (present on 24/24 prompt records, and on each of the 13 plumbing records) |
 | `attributes.promptSource` | `"typed"` or `"sdk"` |
 | `attributes.permissionMode` | `"default"`, `"dontAsk"`, `"bypassPermissions"` |
 | `content[0]` | the prompt text, truncated at 4000 chars |
 
 `promptId` is the pivot of the whole mapping, and how a record gets one depends on
-its type: **prompt records carry it (37/37), assistant records never do (0/249).** A
+its type: **prompt records carry it (24/24), assistant records never do (0/249).** A
 step's turn is found by walking `parentUuid` up to the nearest ancestor that has a
 `promptId` — 249/249 resolved that way, median 2 hops, max 6, no dangling parents.
 That is exact attribution rather than inference from adjacency, which is what makes
