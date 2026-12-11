@@ -5,6 +5,7 @@ import { Sidebar } from "./components/Sidebar.js";
 import { GraphView } from "./components/GraphView.js";
 import { TimelineView } from "./components/TimelineView.js";
 import { TreeView } from "./components/TreeView.js";
+import { TurnsView } from "./components/TurnsView.js";
 import { DetailPanel } from "./components/DetailPanel.js";
 
 /**
@@ -50,6 +51,7 @@ export function App() {
                 {view === "graph" ? <GraphView trace={trace} /> : null}
                 {view === "timeline" ? <TimelineView trace={trace} /> : null}
                 {view === "tree" ? <TreeView trace={trace} /> : null}
+                {view === "turns" ? <TurnsView trace={trace} /> : null}
               </div>
             </>
           ) : (

@@ -95,7 +95,7 @@ export interface ViewerState {
   loading: boolean;
   error: string | null;
   serverOnline: boolean;
-  view: "graph" | "timeline" | "tree";
+  view: "graph" | "timeline" | "tree" | "turns";
 }
 
 export const viewerStore = create<ViewerState>({
