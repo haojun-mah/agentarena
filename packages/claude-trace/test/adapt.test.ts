@@ -266,6 +266,47 @@ describe("shapes", () => {
   });
 });
 
+describe("CLI plumbing", () => {
+  it("does not turn a /model command into a user turn", () => {
+    // Real shape: a slash command is three plain-string user records sharing one
+    // promptId. Treating them as prompts invented turns named "user" whose text
+    // was "<command-name>/model</command-name>" — 13 of 37 string-content user
+    // records across the real transcripts are this plumbing.
+    const records: RawRecord[] = [
+      { ...prompt("u0", "2026-01-01T00:00:00.000Z", "<command-name>/model</command-name>", "p-plumb") },
+      { ...prompt("u1", "2026-01-01T00:00:00.100Z", "<local-command-stdout>Set model", "p-plumb") },
+      prompt("u2", "2026-01-01T00:00:01.000Z", "Now do the real work", "p1"),
+    ];
+    const { trace, skipped } = adapt(records);
+    const turns = trace.spans.filter((span) => span.kind === "message" && span.attributes?.role === "user");
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.id).toBe(trace.spans.find((span) => span.attributes?.promptId === "p1")!.id);
+    // The plumbing is still visible, as notices, not as turns.
+    const notices = trace.spans.filter((span) => span.kind === "message" && span.attributes?.role === "notice");
+    expect(notices).toHaveLength(2);
+    expect(notices.every((span) => (span.attributes as Record<string, unknown>).plumbing === true)).toBe(true);
+    expect(skipped["user:duplicate-prompt"] ?? 0).toBe(0);
+  });
+
+  it("keeps a real prompt that merely contains angle brackets", () => {
+    const records: RawRecord[] = [
+      prompt("u0", "2026-01-01T00:00:00.000Z", "why does <div> collapse here?", "p1"),
+    ];
+    const { trace } = adapt(records);
+    const turns = trace.spans.filter((span) => span.kind === "message" && span.attributes?.role === "user");
+    expect(turns).toHaveLength(1);
+  });
+
+  it("does not attach a notice to a promptId that has no turn", () => {
+    const records: RawRecord[] = [
+      prompt("u0", "2026-01-01T00:00:00.000Z", "<bash-input>ls</bash-input>", "p-orphan"),
+    ];
+    const { trace } = adapt(records);
+    const notice = trace.spans.find((span) => span.attributes?.role === "notice")!;
+    expect(notice.attributes?.promptId).toBeUndefined();
+  });
+});
+
 describe("turns", () => {
   it("keeps the harness's own turn duration beside the derived one", () => {
     const { trace } = adapt(oneTurn());

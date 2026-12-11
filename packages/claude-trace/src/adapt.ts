@@ -64,6 +64,35 @@ const MAX_ATTRIBUTE_CHARS = 8000;
 /** How a synthetic `user` record that is not a prompt is labelled. */
 const INTERRUPT_PREFIX = "[Request interrupted by user";
 
+/**
+ * CLI plumbing written as a plain-string user record: `/model`, `/exit`,
+ * `!bash` invocations and their stdout, compaction notices. Verified on the real
+ * files — 13 of 37 string-content user records are one of these, and treating
+ * them as prompts invents turns the human never took (a `/model` switch showed up
+ * as a user turn named "user" with the command text as its prompt).
+ *
+ * A real prompt can contain angle brackets, so only these exact element names
+ * count, and only at the very start of the message.
+ */
+const PLUMBING_PREFIXES = [
+  "<local-command-caveat>",
+  "<local-command-stdout>",
+  "<local-command-stderr>",
+  "<command-name>",
+  "<command-message>",
+  "<command-args>",
+  "<bash-input>",
+  "<bash-stdout>",
+  "<bash-stderr>",
+  "<user-prompt-submit-hook>",
+];
+
+/** The CLI's own slash/bash plumbing, rather than something the human typed. */
+function isPlumbing(text: string): boolean {
+  const trimmed = text.trimStart();
+  return PLUMBING_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
 interface AdapterOptions {
   /** Absolute path the trace came from, if any. */
   file?: string;
@@ -381,6 +410,7 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
           .join("\n");
         if (notice) {
           const interrupted = notice.startsWith(INTERRUPT_PREFIX);
+          const plumbing = isPlumbing(notice);
           const pid = promptIdOf(record) ?? openPromptId;
           const turn = pid ? turnSpans.get(pid) : undefined;
           const span: Span = {
@@ -392,7 +422,14 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
             start: at,
             end: at,
             status: interrupted ? "cancelled" : "ok",
-            attributes: { role: interrupted ? "interrupt" : "notice", promptId: pid },
+            attributes: {
+              role: interrupted ? "interrupt" : "notice",
+              // Only name a turn that exists: plumbing carries a promptId of its
+              // own that never became a turn, and pointing at a missing id is a
+              // dangling reference in the tree.
+              ...(turn ? { promptId: pid } : {}),
+              ...(plumbing ? { plumbing: true } : {}),
+            },
             content: [{ type: "text", text: truncateText(notice, MAX_TEXT) }],
           };
           add(span);
@@ -782,9 +819,14 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
 
 // ---- record predicates and extractors ---------------------------------------
 
-/** A prompt is a user record whose content is a plain string. */
+/**
+ * A prompt is a user record whose content is a plain string that is not CLI
+ * plumbing. Tool results have array content, so they are excluded too; the
+ * string test alone would still let `/model` through as a turn.
+ */
 function isPrompt(record: RawRecord): boolean {
-  return record.type === "user" && typeof record.message?.content === "string";
+  if (record.type !== "user" || typeof record.message?.content !== "string") return false;
+  return !isPlumbing(record.message.content);
 }
 
 function promptText(record: RawRecord): string | undefined {
