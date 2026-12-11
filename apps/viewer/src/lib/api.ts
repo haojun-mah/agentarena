@@ -19,7 +19,10 @@ export interface RunSummary {
 export interface SessionFileInfo {
   file: string;
   project: string;
+  /** Lossy decode of the project directory name; wrong for any path with a `-`. */
   cwdGuess: string;
+  /** cwd the session header recorded, when the server read it. */
+  cwd?: string | null;
   sessionId: string;
   mtimeMs: number;
   sizeBytes: number;

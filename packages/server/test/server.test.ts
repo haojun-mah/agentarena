@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Span } from "@agentarena/schema";
@@ -43,6 +43,28 @@ async function json(path: string, init?: RequestInit): Promise<{ status: number;
     // keep the raw text for HTML/static responses
   }
   return { status: response.status, body };
+}
+
+/** A second server rooted at a fixture sessions dir; returns its fetch + close. */
+async function startServerProbe(sessionsRoot: string) {
+  const probeDir = await mkdtemp(join(tmpdir(), "agentarena-probe-"));
+  const probe = await startServer({ port: 0, dataDir: probeDir, host: "127.0.0.1", sessionsRoot });
+  const get = (async (path: string) => {
+    const response = await fetch(`${probe.url}${path}`);
+    const text = await response.text();
+    let body: any = text;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // raw text is fine
+    }
+    return { status: response.status, body };
+  }) as ((path: string) => Promise<{ status: number; body: any }>) & { close: () => Promise<void> };
+  get.close = async () => {
+    await probe.close();
+    await rm(probeDir, { recursive: true, force: true });
+  };
+  return get;
 }
 
 const post = (path: string, payload: unknown): RequestInit => ({
@@ -177,11 +199,464 @@ describe("session loading", () => {
     const response = await json("/api/sessions/load", post("/api/sessions/load", { file: "/nope/nothing.jsonl" }));
     expect(response.status).toBe(404);
   });
+
+  it("says when a cwd filter matched nothing, rather than a neighbouring session", async () => {
+    // Regression guard: /api/sessions/newest used to answer with the globally
+    // newest session whenever no file matched ?cwd=, so the viewer's "open this
+    // directory's latest run" quietly opened another project's trace.
+    const root = await mkdtemp(join(tmpdir(), "agentarena-sessions-"));
+    const dir = join(root, "--projects-other--");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "other.jsonl"),
+      `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/projects/other" })}\n`,
+      "utf8",
+    );
+
+    const newest = await startServerProbe(root);
+    try {
+      const miss = await newest("/api/sessions/newest?cwd=/projects/wanted");
+      expect(miss.status).toBe(200);
+      expect(miss.body.file).toBeNull();
+      expect(miss.body.matched).toBe(false);
+
+      const hit = await newest("/api/sessions/newest?cwd=/projects/other");
+      expect(hit.body.file).toMatch(/other\.jsonl$/);
+      expect(hit.body.matched).toBe(true);
+
+      // No filter at all still means "newest anywhere", unchanged.
+      const unfiltered = await newest("/api/sessions/newest");
+      expect(unfiltered.body.file).toMatch(/other\.jsonl$/);
+      expect(unfiltered.body.matched).toBeUndefined();
+    } finally {
+      await newest.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("lists the cwd each session header recorded, not the decoded directory name", async () => {
+    // The project directory name is a lossy encoding (it maps `-` in a real path
+    // to the same `-` it uses for `/`), so the sidebar used to label a project
+    // with a path that never existed. /api/sessions now carries the header cwd.
+    const root = await mkdtemp(join(tmpdir(), "agentarena-sessions-"));
+    const dir = join(root, "--home-u-small-fish--");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "a.jsonl"),
+      `${JSON.stringify({ type: "session", version: 3, id: "x", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/home/u/small-fish" })}\n`,
+      "utf8",
+    );
+
+    const get = await startServerProbe(root);
+    try {
+      const { status, body } = await get("/api/sessions");
+      expect(status).toBe(200);
+      expect(body.sessions).toHaveLength(1);
+      expect(body.sessions[0].cwd).toBe("/home/u/small-fish");
+      expect(body.sessions[0].cwdGuess).toBe("/home/u/small/fish");
+    } finally {
+      await get.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("static viewer", () => {
   it("serves /api/health even when no viewer is configured", async () => {
     const response = await json("/api/health");
     expect(response.status).toBe(200);
+  });
+});
+
+describe("client faults are 4xx, not 500", () => {
+  it("rejects a body that is not JSON with 400 invalid_json", async () => {
+    // Regression guard: JSON.parse used to throw straight out of readJson into
+    // the top-level catch, so a typo in a POST body answered
+    // 500 {"error":"internal"} -- "the server is broken" for a request the
+    // client can fix, and the thing a viewer retries forever.
+    const response = await fetch(`${server.url}/api/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
+    });
+    const body = (await response.json()) as { error: string; message?: string };
+    expect(response.status).toBe(400);
+    expect(body.error).toBe("invalid_json");
+    // The detail is kept: it names the parse position, which is what a client
+    // author needs to fix the payload.
+    expect(body.message).toContain("not valid JSON");
+  });
+
+  it("still saves a well-formed run after rejecting a broken one", async () => {
+    // The 400 path must not wedge the handler or leave state behind.
+    await fetch(`${server.url}/api/runs`, { method: "POST", body: "{" });
+    const saved = await json("/api/runs", post("/api/runs", { id: "ok", name: "ok", spans: [span({ id: "a" })] }));
+    expect(saved.status).toBe(201);
+    expect(saved.body.id).toBe("ok");
+  });
+
+  it("answers 404 when deleting a run that does not exist", async () => {
+    // Regression guard: rm(..., {force: true}) swallows a missing file, so a
+    // DELETE for a run that was never saved answered 200 {deleted} -- a viewer
+    // would drop a row it still had, and a client could not tell the two apart.
+    const first = await json("/api/runs/never-saved", { method: "DELETE" });
+    expect(first.status).toBe(404);
+    expect(first.body.error).toBe("run_not_found");
+    // Deleting twice must not start succeeding on the second call either.
+    const second = await json("/api/runs/never-saved", { method: "DELETE" });
+    expect(second.status).toBe(404);
+  });
+
+  it("answers 200 exactly once for a run that exists", async () => {
+    await json("/api/runs", post("/api/runs", { id: "twice", name: "twice", spans: [span({ id: "a" })] }));
+    const first = await json("/api/runs/twice", { method: "DELETE" });
+    expect(first.status).toBe(200);
+    expect(first.body.deleted).toBe("twice");
+    const second = await json("/api/runs/twice", { method: "DELETE" });
+    expect(second.status).toBe(404);
+  });
+});
+
+describe("ingest accepts only ids it can serve back", () => {
+  it("answers 400 when the trace has no id, instead of 500", async () => {
+    const response = await json("/api/runs", post("/api/runs", { name: "no id", spans: [] }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_trace");
+    expect(String(response.body.message)).toContain("id");
+  });
+
+  it("answers 400 for a non-string id, instead of 500", async () => {
+    const response = await json("/api/runs", post("/api/runs", { id: 42, name: "numeric", spans: [] }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_trace");
+  });
+
+  it("refuses an id that would be rewritten on the way to disk", async () => {
+    // safeName("a/b") is "a_b", so storing this id and answering {"id":"a/b"}
+    // makes two different runs share one file, and the first one vanishes.
+    const response = await json("/api/runs", post("/api/runs", { id: "a/b", name: "slash", spans: [] }));
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_trace");
+    expect(String(response.body.message)).toContain("a/b");
+  });
+
+  it("keeps two runs with different ids apart", async () => {
+    const first = await json("/api/runs", post("/api/runs", { id: "keep-1", name: "first", spans: [] }));
+    const second = await json("/api/runs", post("/api/runs", { id: "keep-2", name: "second", spans: [] }));
+    expect([first.status, second.status]).toEqual([201, 201]);
+
+    const list = await json("/api/runs");
+    const names = list.body.runs.map((run: { name: string }) => run.name);
+    expect(names).toContain("first");
+    expect(names).toContain("second");
+  });
+
+  it("answers 400 for malformed percent-encoding in a run id", async () => {
+    const response = await json("/api/runs/%E0%A4%A");
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_id");
+  });
+});
+
+describe("live span ingest rejects what is not a span", () => {
+  it("answers 400 for a batch containing a span with no id", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "bad batch" }));
+    const runId = started.body.runId as string;
+
+    const response = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [
+        span({ id: "fine" }),
+        { traceId: "t", kind: "tool", name: "no id", start: 1, end: 2, status: "ok" },
+      ]),
+    );
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_span");
+    // The message has to locate the offending item: a batch is all-or-nothing,
+    // so "index 1" is the difference between a fixable report and a shrug.
+    expect(String(response.body.message)).toContain("index 1");
+    expect(String(response.body.message)).toContain("id");
+  });
+
+  it("stores nothing when any span in the batch is rejected", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "atomic" }));
+    const runId = started.body.runId as string;
+
+    await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "good-one" }), null]),
+    );
+
+    // A live run only reaches disk at finish, so closing it is how the stored
+    // state becomes observable at all.
+    await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    const state = await json(`/api/runs/${runId}`);
+    expect(state.status).toBe(200);
+    expect(state.body.trace.spans).toHaveLength(0);
+  });
+
+  it("answers 400 for a kind or status outside the declared unions", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "unions" }));
+    const runId = started.body.runId as string;
+
+    const badKind = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "k", kind: "telepathy" as never })]),
+    );
+    expect(badKind.status).toBe(400);
+    expect(String(badKind.body.message)).toContain("kind");
+
+    const badStatus = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "s", status: "exploded" as never })]),
+    );
+    expect(badStatus.status).toBe(400);
+    expect(String(badStatus.body.message)).toContain("status");
+  });
+
+  it("still accepts a well-formed batch", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "good" }));
+    const runId = started.body.runId as string;
+
+    const accepted = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, [span({ id: "a" }), span({ id: "b", parentId: "a" })]),
+    );
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.accepted).toBe(2);
+  });
+});
+
+describe("a stored run that cannot be read back", () => {
+  /** A run object good enough for POST /api/runs, which only checks shape. */
+  function trace(id: string) {
+    return {
+      id,
+      name: `run ${id}`,
+      startedAt: 1000,
+      endedAt: 2000,
+      source: { harness: "test" },
+      spans: [],
+      links: [],
+      issues: [],
+      totals: {
+        spanCount: 0,
+        llmCalls: 0,
+        toolCalls: 0,
+        errors: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cost: 0,
+        durationMs: 0,
+        busyMs: 0,
+      },
+    };
+  }
+
+  it("answers 500 for a truncated file instead of 404 run_not_found", async () => {
+    // What a crash between write and rename leaves behind: the run was listed,
+    // so a 404 here points the operator at their URL instead of the bad file.
+    await mkdir(join(dataDir, "runs"), { recursive: true });
+    await writeFile(join(dataDir, "runs", "broken.json"), '{"id":"broken","name":"brok', "utf8");
+
+    const { status, body } = await json("/api/runs/broken");
+    expect(status).toBe(500);
+    expect(body.error).toBe("run_unreadable");
+    expect(String(body.message)).toContain("broken.json");
+  });
+
+  it("still answers 404 for a run that was never written", async () => {
+    const { status, body } = await json("/api/runs/never-existed");
+    expect(status).toBe(404);
+    expect(body.error).toBe("run_not_found");
+  });
+
+  it("lists the runs it can read and names the ones it cannot", async () => {
+    await json("/api/runs", post("/api/runs", trace("readable")));
+    await writeFile(join(dataDir, "runs", "broken.json"), '{"id":"broken"', "utf8");
+
+    const { status, body } = await json("/api/runs");
+    expect(status).toBe(200);
+    expect(body.runs.map((r: { id: string }) => r.id)).toEqual(["readable"]);
+    // Silently dropping the file is how a run disappears from the sidebar with
+    // no explanation: the file is there, the list is shorter, nothing says why.
+    expect(body.unreadable).toHaveLength(1);
+    expect(body.unreadable[0].file).toBe("broken.json");
+    expect(String(body.unreadable[0].message)).toContain("broken.json");
+  });
+
+  it("omits the unreadable field entirely when every run reads back", async () => {
+    await json("/api/runs", post("/api/runs", trace("fine")));
+    const { body } = await json("/api/runs");
+    expect(body.runs.map((r: { id: string }) => r.id)).toEqual(["fine"]);
+    expect(body).not.toHaveProperty("unreadable");
+  });
+
+  it("answers 404 on delete of a run that is not there, and removes one that is", async () => {
+    const missing = await json("/api/runs/ghost", { method: "DELETE" });
+    expect(missing.status).toBe(404);
+
+    await json("/api/runs", post("/api/runs", trace("doomed")));
+    const deleted = await json("/api/runs/doomed", { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect((await json("/api/runs/doomed")).status).toBe(404);
+  });
+});
+
+describe("saving a run is atomic", () => {
+  it("leaves no temporary file behind and stores exactly one file per run", async () => {
+    // Write a live run and finish it: the write path used by the arena itself.
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "atomic" }));
+    const runId = started.body.runId as string;
+    await json(`/api/runs/${runId}/spans`, post(`/api/runs/${runId}/spans`, [span({ id: "s" })]));
+    const finished = await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    expect(finished.status).toBe(200);
+
+    const files = await readdir(join(dataDir, "runs"));
+    // A `.name.json.<pid>.<ts>.tmp` left in the directory is a write that did
+    // not complete, and it would be listed as a run by anything reading *.json.
+    expect(files.filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(files).toEqual([`${finished.body.id}.json`]);
+  });
+
+  it("never exposes a partially written run: the file is complete when it appears", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "atomic2" }));
+    const runId = started.body.runId as string;
+    for (let i = 0; i < 20; i++) {
+      await json(`/api/runs/${runId}/spans`, post(`/api/runs/${runId}/spans`, [span({ id: `s${i}` })]));
+    }
+    const finished = await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+    const traceId = finished.body.id as string;
+
+    // Read the file directly, bypassing the server: whatever is on disk under
+    // the real name must parse, which is the property the temp+rename buys.
+    const raw = await readFile(join(dataDir, "runs", `${traceId}.json`), "utf8");
+    expect(() => JSON.parse(raw)).not.toThrow();
+    expect(JSON.parse(raw).spans).toHaveLength(20);
+  });
+});
+
+describe("deleting a run reports why it failed", () => {
+  /**
+   * A run file that exists but cannot be unlinked.
+   *
+   * `unlink` needs write permission on the *directory*, not the file, so making
+   * runs/ read-only is how a delete fails while the file is still right there.
+   * deleteRun used to swallow every error into `false`, so this answered 404
+   * run_not_found -- the viewer dropped the row while the file stayed on disk,
+   * and an operator had no way to learn that the delete had failed. GET on the
+   * same id already splits missing from unreadable; DELETE now does too.
+   */
+  async function withReadOnlyRuns<T>(body: () => Promise<T>): Promise<T> {
+    const runs = join(dataDir, "runs");
+    await chmod(runs, 0o555);
+    try {
+      return await body();
+    } finally {
+      await chmod(runs, 0o755);
+    }
+  }
+
+  // Root bypasses the permission bits, so a read-only directory removes nothing
+  // and the fixture would assert on a state it cannot create. Skip there rather
+  // than pass trivially or fail for the wrong reason; CI runs as a normal user.
+  const needsPermissionChecks = process.getuid?.() !== 0;
+
+  it.skipIf(!needsPermissionChecks)("answers 500 run_delete_failed when the file exists but cannot be removed", async () => {
+    await json("/api/runs", post("/api/runs", { id: "locked", name: "locked", spans: [span({ id: "a" })] }));
+
+    const failed = await withReadOnlyRuns(() => json("/api/runs/locked", { method: "DELETE" }));
+
+    expect(failed.status).toBe(500);
+    expect(failed.body.error).toBe("run_delete_failed");
+    expect(failed.body.id).toBe("locked");
+    expect(String(failed.body.message)).toContain("locked.json");
+  });
+
+  it.skipIf(!needsPermissionChecks)("leaves a run readable when its delete failed, and says the delete failed", async () => {
+    // The point of the 500: the caller must be able to trust that a 5xx delete
+    // removed nothing, and that a 404 means the file is genuinely gone. A
+    // correct-looking 404 here is exactly what let the viewer drop a live row.
+    await json("/api/runs", post("/api/runs", { id: "kept", name: "kept", spans: [span({ id: "a" })] }));
+
+    const failed = await withReadOnlyRuns(() => json("/api/runs/kept", { method: "DELETE" }));
+    expect(failed.status).toBe(500);
+
+    const still = await json("/api/runs/kept");
+    expect(still.status).toBe(200);
+    expect(still.body.trace.id).toBe("kept");
+  });
+
+  it("still answers 404 for an absent run, even when the directory would refuse a delete", async () => {
+    // ENOENT must stay "missing" rather than becoming a delete failure: a
+    // read-only data dir is a real state (a mounted volume), and every absent
+    // id would otherwise answer 500.
+    const missing = await withReadOnlyRuns(() => json("/api/runs/never-there", { method: "DELETE" }));
+    expect(missing.status).toBe(404);
+    expect(missing.body.error).toBe("run_not_found");
+  });
+});
+
+describe("live span close patches", () => {
+  it("merges a close patch into the span instead of replacing it", async () => {
+    // `RunSink.close(id, patch)` posts `{id, end, status}` -- three fields, no
+    // kind/name/start. Storing that as a whole span blanked the span; a field
+    // check then rejected it. Both endings lost the close.
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "patched" }));
+    const runId: string = started.body.runId;
+    const opened = span({ id: "llm-1", kind: "llm", name: "gpt", start: 1000, end: 1000, status: "running" });
+    opened.end = null;
+    await json(`/api/runs/${runId}/spans`, post(`/api/runs/${runId}/spans`, opened));
+    const patched = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, { id: "llm-1", end: 2500, status: "ok" }),
+    );
+    expect(patched.status).toBe(202);
+    expect(patched.body.accepted).toBe(1);
+    await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+
+    const loaded = await json(`/api/runs/${runId}`);
+    const saved = loaded.body.trace.spans;
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ id: "llm-1", kind: "llm", name: "gpt", start: 1000, end: 2500, status: "ok" });
+    expect(loaded.body.trace.totals.llmCalls).toBe(1);
+    expect(loaded.body.trace.totals.busyMs).toBe(1500);
+    expect(loaded.body.trace.issues).toEqual([]);
+  });
+
+  it("still rejects a patch that names no known span and is not a span", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "bad" }));
+    const runId: string = started.body.runId;
+    const response = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, { id: "ghost", end: 9, status: "ok" }),
+    );
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_span");
+    expect(response.body.message).toContain("ghost");
+  });
+});
+
+describe("runs stored without derived totals", () => {
+  it("lists a thin trace with recomputed totals instead of undefined", async () => {
+    // `POST /api/runs` accepts any object with a spans array, so a trace from
+    // another harness arrives without `totals`. The sidebar reads
+    // `run.totals.durationMs` straight off the list, which crashed on
+    // undefined; skipping the run was the other wrong answer.
+    const thin = {
+      id: "thin-1",
+      name: "thin",
+      startedAt: 1000,
+      spans: [span({ id: "s1", start: 1000, end: 1500, kind: "tool" })],
+    };
+    const created = await fetch(`${server.url}/api/runs`, post("/api/runs", thin));
+    expect(created.status).toBe(201);
+    const listed = await json("/api/runs");
+    const run = (listed.body.runs as any[]).find((item) => item.id === "thin-1");
+    expect(run).toBeDefined();
+    expect(run.totals.spanCount).toBe(1);
+    expect(run.totals.toolCalls).toBe(1);
+    expect(run.totals.durationMs).toBe(500);
   });
 });

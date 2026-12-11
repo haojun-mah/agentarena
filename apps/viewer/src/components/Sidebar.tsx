@@ -140,6 +140,16 @@ function formatBytesShort(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)}M`;
 }
 
+/**
+ * Label for a project group: the path the session header recorded, else the
+ * directory-name decode. The decode cannot represent a `-` in a path, so for a
+ * directory like `.../small-fish-delegate` it produced `.../small/fish/delegate`
+ * -- a path that does not exist, shown as if it were the project's location.
+ */
+function sessionCwdLabel(file: SessionFileInfo): string {
+  return file.cwd ?? file.cwdGuess;
+}
+
 function groupByProject(
   files: SessionFileInfo[],
 ): Array<{ project: string; cwd: string; files: SessionFileInfo[] }> {
@@ -149,7 +159,7 @@ function groupByProject(
     if (existing) {
       existing.files.push(file);
     } else {
-      groups.set(file.project, { project: file.project, cwd: file.cwdGuess, files: [file] });
+      groups.set(file.project, { project: file.project, cwd: sessionCwdLabel(file), files: [file] });
     }
   }
   return [...groups.values()].slice(0, 12);
