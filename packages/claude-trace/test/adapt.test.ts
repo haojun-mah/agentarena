@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readableTrace } from "@agentarena/schema";
 import { adaptTranscript, parseTranscriptText } from "../src/index.js";
 import type { RawRecord } from "../src/index.js";
 
@@ -585,12 +586,27 @@ describe("trace identity", () => {
     expect(b.spans.map((span) => span.id)).toEqual(a.spans.map((span) => span.id));
   });
 
-  it("says the harness is unknown, because the schema enum has no slot for it", () => {
+  it("says which harness wrote the trace, and repeats it per span", () => {
+    // The source field used to say "unknown" and explain itself in an attribute,
+    // because the schema's union had no `claude-code`. Now that a harness name is
+    // a validated string, the trace declares what wrote it and the attribute is
+    // the span-level copy, not the only copy.
     const { trace } = adapt(oneTurn());
-    expect(trace.source.harness).toBe("unknown");
+    expect(trace.source.harness).toBe("claude-code");
     const root = trace.spans.find((span) => span.kind === "agent")!;
     expect(root.attributes?.harness).toBe("claude-code");
+    expect(root.attributes?.harnessLabel).toBe("claude-code");
     expect(root.tags).toContain("harness:claude-code");
+  });
+
+  it("survives a round trip through the schema's own repair boundary", () => {
+    // The field that says which harness wrote a trace must not be the field an
+    // unfamiliar harness cannot use: this is what the Rust server rejected and
+    // what `readableTrace` used to rewrite. Both are exercised here.
+    const { trace } = adapt(oneTurn());
+    const { trace: repaired, repairs } = readableTrace(JSON.parse(JSON.stringify(trace)));
+    expect(repaired.source.harness).toBe("claude-code");
+    expect(repairs).toEqual([]);
   });
 
   it("passes the schema's own validator", () => {

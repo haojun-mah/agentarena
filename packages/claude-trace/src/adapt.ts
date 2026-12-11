@@ -273,9 +273,10 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
       entrypoint,
       ...(options.file ? { file: options.file } : {}),
       recordCount: records.length,
-      // The schema's harness enum is closed, so the trace source says "unknown"
-      // and the real harness is named here instead of being lost.
-      harnessNote: 'source.harness is "unknown": the schema enum has no claude-code member',
+      // Kept as a fact about the trace, not a confession: the source field is
+      // the primary signal now, and this duplicates it for span-level filtering
+      // (the sidebar groups by `source`, a span filter reads attributes).
+      harnessLabel: CLAUDE_CODE_HARNESS,
     },
   };
 
@@ -647,11 +648,12 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
     startedAt: traceStart,
     endedAt: lastTime,
     source: {
-      // Closed enum in `packages/schema/src/types.ts`: there is no
-      // "claude-code" member, and `readableTrace` rewrites anything else to
-      // "unknown" while recording a repair. Say "unknown" deliberately and put
-      // the harness on the root span (attributes.harness, tags) instead.
-      harness: "unknown",
+      // The harness name now survives the schema and both servers, so the trace
+      // says what wrote it instead of saying "unknown" and repeating the name in
+      // an attribute. The root span still carries `attributes.harness` and the
+      // tag, because those are how a reader filters spans — but `source` is the
+      // field the sidebar shows, and it should be the truth.
+      harness: CLAUDE_CODE_HARNESS,
       ...(options.file ? { file: options.file } : {}),
       sessionId,
     },
