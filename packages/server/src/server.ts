@@ -248,9 +248,9 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
       // sends and what `RunSink.close(id, patch)` documents. Storing that
       // fragment as a whole span replaced the span it named, so every live run
       // saved with `end: null` and `status: "running"` -- and once the check
-      // below started validating field types, the close was rejected outright.
-      // The patch is merged into the span it names; an unknown id still inserts,
-      // so a first post works either way.
+      // below started validating field types, the close was rejected outright
+      // with `has no string name`. The patch is merged into the span it names;
+      // an unknown id still inserts, so a first post works either way.
       const merged = spans.map((span) => run.merge(span));
       // Validate the whole batch before storing any of it: a caller that gets
       // "400 invalid_span at index 1" can fix its recorder, but a caller whose
@@ -258,8 +258,8 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
       // harness posts to, and a span with no id does not merely look odd -- it
       // collides on the undefined key in buildForest, so the viewer shows the
       // run as empty while the server had every span. Validation runs on the
-      // merged span, so a close is judged by what it produces, not by the three
-      // fields it chose to send.
+      // merged span, so a close patch is judged by what it produces, not by the
+      // three fields it chose to send.
       const problem = spanProblem(merged);
       if (problem) {
         sendJson(res, 400, { error: "invalid_span", message: problem });

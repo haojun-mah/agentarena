@@ -637,3 +637,26 @@ describe("live span close patches", () => {
     expect(response.body.message).toContain("ghost");
   });
 });
+
+describe("runs stored without derived totals", () => {
+  it("lists a thin trace with recomputed totals instead of undefined", async () => {
+    // `POST /api/runs` accepts any object with a spans array, so a trace from
+    // another harness arrives without `totals`. The sidebar reads
+    // `run.totals.durationMs` straight off the list, which crashed on
+    // undefined; skipping the run was the other wrong answer.
+    const thin = {
+      id: "thin-1",
+      name: "thin",
+      startedAt: 1000,
+      spans: [span({ id: "s1", start: 1000, end: 1500, kind: "tool" })],
+    };
+    const created = await fetch(`${server.url}/api/runs`, post("/api/runs", thin));
+    expect(created.status).toBe(201);
+    const listed = await json("/api/runs");
+    const run = (listed.body.runs as any[]).find((item) => item.id === "thin-1");
+    expect(run).toBeDefined();
+    expect(run.totals.spanCount).toBe(1);
+    expect(run.totals.toolCalls).toBe(1);
+    expect(run.totals.durationMs).toBe(500);
+  });
+});
