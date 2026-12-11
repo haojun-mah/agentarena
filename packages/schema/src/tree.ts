@@ -6,7 +6,7 @@ import type {
   TraceIssue,
   TraceTotals,
 } from "./types.js";
-import { EMPTY_TOTALS, isTerminalStatus, SPAN_KINDS, SPAN_STATUSES } from "./types.js";
+import { EMPTY_TOTALS, harnessName, isHarnessName, isTerminalStatus, SPAN_KINDS, SPAN_STATUSES } from "./types.js";
 
 /**
  * Tree algebra over the flat span list.
@@ -460,15 +460,22 @@ export function readableTrace(raw: unknown): { trace: Trace; repairs: TraceRepai
 
   const rawSource = source.source !== null && typeof source.source === "object" ? (source.source as Record<string, unknown>) : null;
   const harness = rawSource?.harness;
-  if (!rawSource || !["pi", "arena", "otel", "unknown"].includes(String(harness))) {
+  // A harness name is carried through when it is *shaped* like one, not only
+  // when it is on a list. Refusing an unfamiliar name here discarded real
+  // provenance -- a third-party adapter's `claude-code` became `unknown` and a
+  // repair, so the very field that says which harness produced a trace was the
+  // one field an unknown harness could not use.
+  if (!rawSource || !isHarnessName(harness)) {
     repairs.push({
       field: "source",
-      problem: rawSource ? `harness ${JSON.stringify(harness)} is not a known harness` : "missing",
+      problem: rawSource
+        ? `harness ${JSON.stringify(harness)} is not a usable harness name`
+        : "missing",
     });
   }
   const traceSource = {
     ...(rawSource ?? {}),
-    harness: (["pi", "arena", "otel", "unknown"].includes(String(harness)) ? harness : "unknown") as Trace["source"]["harness"],
+    harness: harnessName(harness) as Trace["source"]["harness"],
   };
 
   const name = typeof source.name === "string" && source.name.length > 0 ? source.name : null;

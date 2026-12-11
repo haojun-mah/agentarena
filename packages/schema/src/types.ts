@@ -110,12 +110,62 @@ export interface SpanLink {
 }
 
 export interface TraceSource {
-  /** Which harness or system produced this trace. */
-  harness: "pi" | "arena" | "otel" | "unknown";
+  /**
+   * Which harness or system produced this trace.
+   *
+   * A *validated* string rather than a closed union. The union was honest while
+   * `pi` was the only recorder, but every new adapter is a new member and a new
+   * schema release, and the Rust server keeps its own copy of the list — so a
+   * trace from a harness the enum has not heard of is rejected at ingest before
+   * anyone can look at it. That happened for real: `claude-trace` posting
+   * `harness: "claude-code"` was refused by `agentarena --serve` with
+   * `400 invalid_trace`, while the same trace was fine under `"unknown"` and the
+   * adapter tagged it on the root span instead.
+   *
+   * The values below are the ones this repo knows how to name; anything else is
+   * accepted and carried through verbatim, so a third-party harness is not
+   * second-class. Consumers that care (the sidebar, the top bar) only ever
+   * print it, so an unfamiliar value is a label, not a crash. Keep this list in
+   * sync with `KNOWN_HARNESSES` in `agentarena-core/src/model.rs` — the Rust
+   * server reads the same field and must accept what this writes.
+   */
+  harness: KnownHarness | (string & {});
   /** Absolute path on disk, when the trace came from a file. */
   file?: string;
   /** Session id inside the harness, when applicable. */
   sessionId?: string;
+}
+
+/** Harness names this repo recognises by name; any other string is still valid. */
+export type KnownHarness = "pi" | "arena" | "otel" | "claude-code" | "unknown";
+
+export const KNOWN_HARNESSES: readonly KnownHarness[] = [
+  "pi",
+  "arena",
+  "otel",
+  "claude-code",
+  "unknown",
+];
+
+/**
+ * Is this a harness name a stored trace may carry?
+ *
+ * A non-empty, printable string is valid; the shape rules are the ones the
+ * server needs to store and the viewer to render — no control characters, no
+ * leading/trailing space, and a bounded length so a trace file cannot smuggle a
+ * megabyte into every sidebar row. `unknown` is the fallback for a trace that
+ * names nothing, which is what a hand-written or older file looks like.
+ */
+export function isHarnessName(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value.length === 0 || value.length > 64) return false;
+  if (value !== value.trim()) return false;
+  return /^[\w.:-]+$/.test(value);
+}
+
+/** The harness a trace declares, or `unknown` when it declares nothing usable. */
+export function harnessName(value: unknown): KnownHarness | string {
+  return isHarnessName(value) ? value : "unknown";
 }
 
 export interface TraceTotals {

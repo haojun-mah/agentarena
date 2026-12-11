@@ -496,12 +496,40 @@ describe("readableTrace", () => {
     expect(repairs).toEqual([{ field: "source", problem: "missing" }]);
   });
 
-  it("rejects a harness the type does not allow, and keeps the rest of the source", () => {
+  it("keeps a harness name it has never heard of, because provenance is not a list", () => {
+    // This used to fall back to `unknown`: the union had four members, so the
+    // fifth harness's name was thrown away and a repair was recorded. A trace
+    // that says which harness wrote it should say so after the round trip.
     const raw = ok();
     raw.source = { harness: "claude-code" } as never;
     const { trace, repairs } = readableTrace(raw);
+    expect(trace.source.harness).toBe("claude-code");
+    expect(repairs).toEqual([]);
+  });
+
+  it("keeps the rest of the source when it replaces an unusable harness name", () => {
+    const raw = ok();
+    raw.source = { harness: "two words" as never, file: "/tmp/session.jsonl" };
+    const { trace, repairs } = readableTrace(raw);
     expect(trace.source.harness).toBe("unknown");
+    expect(trace.source.file).toBe("/tmp/session.jsonl");
     expect(repairs[0]!.field).toBe("source");
+  });
+
+  it("accepts no harness name that a stored file could not sensibly carry", () => {
+    // The name is printed in every sidebar row, so the shape rules matter: a
+    // control character, an unbounded string or surrounding space is not a
+    // harness, and each falls back instead of rendering.
+    for (const bad of ["", " padded", "tab\there", "x".repeat(65), "nul\u0000byte"]) {
+      const raw = ok();
+      raw.source = { harness: bad } as never;
+      expect(readableTrace(raw).trace.source.harness, JSON.stringify(bad)).toBe("unknown");
+    }
+    for (const good of ["pi", "arena", "otel", "claude-code", "cursor", "gemini-cli", "a.b:c-d"]) {
+      const raw = ok();
+      raw.source = { harness: good } as never;
+      expect(readableTrace(raw).trace.source.harness, good).toBe(good);
+    }
   });
 
   it("defaults the collections and the labels instead of leaving them undefined", () => {
