@@ -89,6 +89,14 @@ interface MessageGroup {
   usage?: RawUsage;
   stopReason?: string;
   blocks: RawBlock[];
+  /**
+   * Persistence instant of the record each `blocks[i]` came from, parallel to
+   * `blocks`. Needed because a message's blocks can live in different records
+   * (0.5s apart on real files), and a tool call must start when *its own* block
+   * was written — stamping every call in a message with the group's last record
+   * collapsed all but the final call of a two-tool message to zero width.
+   */
+  blockTimes: Array<number | null>;
   /** Set when any record of the group is a synthesized API error. */
   apiError?: string;
 }
@@ -416,6 +424,7 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
             ...(message.usage ? { usage: message.usage } : {}),
             ...(message.stop_reason ? { stopReason: message.stop_reason } : {}),
             blocks: [],
+            blockTimes: [],
             ...(record.isApiErrorMessage ? { apiError: record.error ?? "api error" } : {}),
           };
           groups.set(messageId, group);
@@ -430,7 +439,10 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
         // the first one wins; a disagreement is reported rather than averaged.
         if (!group.usage && message.usage) group.usage = message.usage;
         if (record.isApiErrorMessage) group.apiError = record.error ?? group.apiError ?? "api error";
-        for (const block of blocksOf(record)) group.blocks.push(block);
+        for (const block of blocksOf(record)) {
+          group.blocks.push(block);
+          group.blockTimes.push(at);
+        }
         break;
       }
 
@@ -730,14 +742,16 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
       if (block.type !== "thinking") continue;
       const text = thinkingTextOf(block);
       if (!text) continue;
+      // Its own record's instant, but never before the request that produced it.
+      const at = Math.max(start, group.blockTimes[index] ?? start);
       add({
         id: `${span.id}:thinking:${index}`,
         traceId: traceIdValue,
         parentId: span.id,
         kind: "thinking",
         name: "thinking",
-        start,
-        end: start,
+        start: at,
+        end: at,
         status: "ok",
         content: [{ type: "thinking", text: truncateText(text, MAX_TEXT) }],
       });
@@ -745,7 +759,7 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
 
     // Tool calls issued by this message: the span opens at the instant the block
     // was persisted and closes when its result arrives.
-    for (const block of group.blocks) {
+    for (const [index, block] of group.blocks.entries()) {
       if (block.type !== "tool_use") continue;
       const toolUseId = asString(block.id);
       if (!toolUseId) {
@@ -756,7 +770,9 @@ export function adaptTranscript(raw: RawTranscript, options: AdapterOptions = {}
         toolUseId,
         name: asString(block.name) ?? "tool",
         input: block.input,
-        at: group.end,
+        // This block's own record, not the message's last one: with two calls in
+        // one message the earlier call's tool time lives between the two records.
+        at: group.blockTimes[index] ?? group.end,
         llmSpanId: span.id,
         turnSpanId: turn?.id ?? null,
       });

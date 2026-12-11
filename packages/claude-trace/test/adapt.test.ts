@@ -206,6 +206,56 @@ describe("shapes", () => {
     expect(tool.content?.[0]).toMatchObject({ type: "toolResult", toolCallId: "toolu_01", text: "2 failed" });
   });
 
+  it("starts each tool at its own block record when one message issues two calls", () => {
+    // Real shape (verified, 5 of 49 spans in one transcript): a message's two
+    // tool_use blocks arrive in two records 0.5s apart, and the first tool runs
+    // in that gap. Stamping both calls with the message's last record made the
+    // first span zero-width and hid its execution time entirely.
+    const records: RawRecord[] = [
+      prompt("u0", "2026-01-01T00:00:00.000Z", "Run both", "p1"),
+      assistantBlock("u1", "u0", "2026-01-01T00:00:04.000Z", "msg_1", {
+        type: "tool_use",
+        id: "toolu_a",
+        name: "Bash",
+        input: { command: "ls" },
+      }),
+      toolResult("u2", "u1", "2026-01-01T00:00:04.400Z", "toolu_a", "a b c"),
+      assistantBlock("u3", "u2", "2026-01-01T00:00:05.000Z", "msg_1", {
+        type: "tool_use",
+        id: "toolu_b",
+        name: "Read",
+        input: { file_path: "/tmp/x" },
+      }),
+      toolResult("u4", "u3", "2026-01-01T00:00:05.900Z", "toolu_b", "contents"),
+    ];
+    const { trace } = adapt(records);
+    const tools = trace.spans.filter((span) => span.kind === "tool").sort((a, b) => a.start - b.start);
+    expect(tools.map((span) => span.name)).toEqual(["Bash", "Read"]);
+    expect(tools[0]!.start).toBe(Date.parse("2026-01-01T00:00:04.000Z"));
+    expect(tools[0]!.end! - tools[0]!.start).toBe(400);
+    expect(tools[1]!.start).toBe(Date.parse("2026-01-01T00:00:05.000Z"));
+    expect(tools[1]!.end! - tools[1]!.start).toBe(900);
+    // Both still belong to the one step that issued them.
+    const step = trace.spans.find((span) => span.kind === "llm")!;
+    expect(tools.every((span) => span.parentId === step.id)).toBe(true);
+  });
+
+  it("places thinking at its own block's instant, not the message start", () => {
+    const records: RawRecord[] = [
+      prompt("u0", "2026-01-01T00:00:00.000Z", "Think", "p1"),
+      assistantBlock("u1", "u0", "2026-01-01T00:00:04.000Z", "msg_1", {
+        type: "thinking",
+        thinking: "hmm",
+        signature: "s",
+      }),
+      assistantBlock("u2", "u1", "2026-01-01T00:00:30.000Z", "msg_1", { type: "text", text: "done" }),
+    ];
+    const { trace } = adapt(records);
+    const thinking = trace.spans.find((span) => span.kind === "thinking")!;
+    expect(thinking.start).toBe(Date.parse("2026-01-01T00:00:04.000Z"));
+    expect(thinking.end).toBe(thinking.start);
+  });
+
   it("does not stretch the step over the tool it called", () => {
     const { trace } = adapt(oneTurn());
     const step = trace.spans.find((span) => span.kind === "llm")!;
