@@ -1,0 +1,380 @@
+# Adapter: Claude Code → AgentArena spans
+
+This is the mapping behind `packages/claude-trace`, the second file-based adapter
+after `packages/pi-trace`. It exists to test one claim from the architecture
+section of the README — *anything that can emit spans can be visualised* — against
+a harness whose session format nobody in this repo designed.
+
+Everything below was verified against the 14 real transcripts in
+`~/.claude/projects` on the machine this was written on (four projects, ~1.1MB of
+JSONL, 249 assistant records, 141 prompts). Where the doc states a count, it is
+the count in those files, not an estimate from documentation.
+
+---
+
+## 1. Why Claude Code, and not Codex or Gemini
+
+The task's order of preference was Codex CLI, then Gemini CLI, then Claude Code.
+The order was not followed, for a reason that is entirely empirical:
+
+| harness | what is on this machine | what the format gives |
+| --- | --- | --- |
+| **Codex CLI** (`~/.codex/sessions/*.jsonl`) | nothing — `~/.codex` does not exist | rollout files exist per the docs; **no sample to verify against** |
+| **Gemini CLI** (`~/.gemini/tmp/<hash>/`) | nothing — `~/.gemini` does not exist | per-hash directories, format undocumented beyond "chats" |
+| **Claude Code** (`~/.claude/projects/<dir>/*.jsonl`) | **14 transcripts, 4 projects** | one JSON object per line, stable field names, ids that line up |
+
+Both of the first two would have meant writing an adapter from prose, against a
+format I could not open, and then *claiming* it worked. That is exactly the failure
+mode a mapping doc should prevent: an adapter that parses a happy-path example from
+a README and silently drops everything real sessions contain.
+
+Claude Code was chosen because it is the only one of the three with real samples
+here, and because the samples are rich in the hard cases (interrupts, API errors,
+rejected tool calls, resumed sessions) that separate a mapping that works from one
+that only compiles. Rule for the next adapter: **pick the harness you can read
+actual files from.** If Codex or Gemini appears on this machine, the same package
+shape applies; `discover.ts` is the only part that would need rewriting.
+
+---
+
+## 2. The file format, as it actually is
+
+```
+~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl
+```
+
+- `<encoded-cwd>` replaces `/` **and** `.` with `-`:
+  `/home/me/code/demo` → `-home-me-code-demo`. Lossy in both directions, so it is
+  a display label only; the `cwd` inside the records is the truth.
+- One session per file, named by its session UUID. On this machine every file's
+  name equals the `sessionId` on its records, and no two files share a session id.
+- Append-only JSONL. The last line is routinely half-written while a session is
+  live, so a reader must consume whole lines and hold the tail back.
+- Two levels deep. `<sessionId>/` (subagent transcripts) and `memory/` sit beside
+  the files, not in them; a naive recursive walk picks up another agent's records.
+
+Record types present (counts across the 14 files):
+
+| `type` | count | meaning |
+| --- | --- | --- |
+| `assistant` | 249 | **one content block per record** (see §3) |
+| `user` | 141 | a prompt, a tool result, or an interrupt notice |
+| `last-prompt` | 44 | bookkeeping: newest prompt + leaf uuid |
+| `file-history-snapshot` | 34 | bookkeeping: file checkpoint metadata |
+| `mode` / `permission-mode` | 30 each | bookkeeping: UI mode changes |
+| `attachment` | 27 | injected context (skill listing, task reminder, edit notice) |
+| `ai-title` | 26 | the session's generated title |
+| `queue-operation` | 24 | bookkeeping: prompt queue |
+| `system` (`subtype:"turn_duration"`) | 12 | the harness's own turn timing |
+
+Only four of those nine carry conversation.
+
+---
+
+## 3. The mapping
+
+```
+Trace                                      ← one transcript file
+└─ agent      "session · <cwd basename>"   ← always one, the root
+   └─ message "user"                       ← one per prompt  (kind: message, role: user)
+      ├─ llm   "claude-sonnet-4-6"         ← one per assistant message (grouped by message.id)
+      │  ├─ thinking "thinking"            ← zero-width, content only
+      │  └─ tool "Bash"                    ← tool_use → tool_result
+      └─ message "interrupt"               ← the CLI's "[Request interrupted…]" notice
+```
+
+### Trace → session
+
+| agentarena | Claude Code | notes |
+| --- | --- | --- |
+| `trace.id` | `claude_<sessionId>` | stable, so republishing is an **upsert** |
+| `trace.name` | `ai-title` record, else first prompt (120 chars), else `session · <cwd>` | the title is what the CLI shows in its own picker |
+| `trace.cwd` | `cwd` on any record | not the directory name — that is lossy |
+| `trace.model` | `message.model` of the first assistant record | excludes `<synthetic>` |
+| `trace.startedAt` / `endedAt` | min/max record timestamp | `endedAt` recomputed from spans by the schema |
+| `trace.source.harness` | **`"unknown"`** | see §5 |
+| root span `kind` | `agent` | the only span that is always present |
+
+### Prompt → `message` turn
+
+A prompt is a `type:"user"` record whose `message.content` is a **plain string**.
+That test is exact: tool results and notices have array content, so a prompt is
+never mistaken for either.
+
+| agentarena | Claude Code |
+| --- | --- |
+| `span.id` | `stableId(traceId, "turn", promptId)` |
+| `start` | record `timestamp` |
+| `attributes.promptId` | `promptId` (present on 141/141 prompts) |
+| `attributes.promptSource` | `"typed"` or `"sdk"` |
+| `attributes.permissionMode` | `"default"`, `"dontAsk"`, `"bypassPermissions"` |
+| `content[0]` | the prompt text, truncated at 4000 chars |
+
+`promptId` is the pivot of the whole mapping. It is present on **every** user and
+assistant record (141/141, 249/249), which means turn attribution is exact rather
+than inferred from adjacency — the thing that makes a multi-turn transcript
+readable as turns instead of a flat list.
+
+### Assistant message → `llm` step
+
+**The format writes one record per content block, all sharing `message.id`.** A
+real message looks like this:
+
+```jsonl
+{"type":"assistant","uuid":"u1","parentUuid":"u0","timestamp":"…:04.000Z","message":{"id":"msg_1","content":[{"type":"thinking",…}]}}
+{"type":"assistant","uuid":"u2","parentUuid":"u1","timestamp":"…:04.100Z","message":{"id":"msg_1","content":[{"type":"text",…}]}}
+{"type":"assistant","uuid":"u3","parentUuid":"u2","timestamp":"…:04.200Z","message":{"id":"msg_1","content":[{"type":"tool_use",…}]}}
+```
+
+Grouping on `message.id` is therefore not an optimisation, it is **required**: three
+records are one API response. Observed group shapes across the samples include
+`thinking,text,tool_use` (35×), `tool_use` alone (23×), `text,tool_use` (15×),
+`thinking,thinking,tool_use,tool_use` (3×) and `thinking,thinking,tool_use,tool_use,tool_use` (1×).
+
+| agentarena | Claude Code |
+| --- | --- |
+| `span.id` | `stableId(traceId, "llm", message.id)` |
+| `parentId` | the turn span from `promptId` |
+| `name` / `model` | `message.model` (`claude-sonnet-4-6`, …) |
+| `start` | **the request instant** — see below |
+| `end` | timestamp of the group's last record |
+| `usage` | `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` |
+| `attributes.blockRecords` | how many records were merged (1, 2, or 3) |
+| `attributes.contentTypes` | `["thinking","text","tool_use"]` |
+| `attributes.stopReason` | `tool_use`, `end_turn`, `stop_sequence` |
+| `attributes.startAnchor` | `prompt` \| `tool-result` \| `interrupt` \| `notice` \| `none` |
+
+**Usage is read from the first record only.** Every block record of a group repeats
+the same counters (verified on all 249), so summing them would multiply a single
+response's tokens by its block count — 3× on a third of real messages, which would
+make Claude Code look three times more expensive than it is.
+
+### Request latency, and why `start` is not the record's own timestamp
+
+The record timestamp is when the response was **persisted**. The request went out
+when the record its `parentUuid` points at was written. So:
+
+```
+llm.start = parent record's timestamp    (walking over attachment/snapshot noise)
+llm.end   = last block record's timestamp
+```
+
+Measured on real files, anchored steps run 1.9s–111.6s (median 8.8s over 67
+anchored steps in the largest transcript); the block-to-block width of the same
+messages is 0–9.1s, median 1.2s. The anchor therefore recovers 7.6s of median
+latency per call that the obvious formula reports as near-instant inference. This
+is the same two-clock lesson as the pi adapter, with a different mechanism.
+
+Two corrections were needed, both found by looking at outliers rather than trusting
+the first formula:
+
+1. **An llm span must not grow to cover the tool it called.** The first version
+   extended `llm.end` to the tool's result so the step "contained" its tool. That
+   made all 61 tool spans in the sample overlap their parent and reported waiting
+   time as generation time — the exact bug the pi adapter's comment documents for
+   tool spans. The step now ends when its last block was written; the turn's width
+   covers the waiting.
+2. **A gap after an interrupt is not latency.** One sample had a 3056s "request" —
+   51 minutes — because the parent of the next assistant record was an interrupt
+   notice, and the user simply walked away. The walk now reports *what it anchored
+   on*, and anything that is not a prompt or a tool result keeps the anchor but is
+   labelled (`startAnchor`) so a reader can tell measured latency from a lower
+   bound. The prompt-anchored steps in that file median 9.4s; the tool-result ones
+   median 8.8s; the two interrupt-anchored ones are point spans.
+
+3. **A tool call starts at its own block's record.** A message's blocks are
+   separate records, and one message can issue two calls half a second apart
+   (5 of 23 tool spans in one real transcript). The first version stamped every
+   call in a message with the message's *last* record, which gave the earlier
+   call a zero-width span and threw its execution time away — 5 of 23 tools read
+   as instantaneous, and `busyMs` silently missed the work. Each call now carries
+   the persistence time of the record its `tool_use` block arrived in, and across
+   all 101 tool spans in the 14 real transcripts **none** is zero-width (median
+   4.0s, p90 117s).
+
+### `tool_use` + `tool_result` → `tool` span
+
+| agentarena | Claude Code |
+| --- | --- |
+| `span.id` | `stableId(traceId, "tool", tool_use.id)` |
+| `parentId` | the `llm` span that issued it |
+| `name` | `tool_use.name` (`Bash`, `Edit`, `Read`, …) |
+| `start` | timestamp of **its own** `tool_use` record (not the message's last) |
+| `end` | timestamp of the `tool_result` record |
+| `status` | `ok` \| `error` (`is_error`) \| `cancelled` (user rejection) |
+| `content[0]` | `{type:"toolResult", text, isError}` from `tool_result.content` |
+| `attributes.input` | the `tool_use.input` object, truncated |
+
+The result arrives as a `type:"user"` record whose `message.content` is an
+**array** holding `{type:"tool_result", tool_use_id, content}`, matched to the call
+by `tool_use_id`. `content` was a plain string in 101/101 samples; the sibling
+`toolUseResult` field holds structured output (`{stdout, stderr, interrupted}` for
+Bash, `{filePath, oldString, newString, structuredPatch}` for Edit) and is used for
+attributes, not as the authoritative text.
+
+**Rejection is not failure.** A denied tool call comes back as
+`toolUseResult: "User rejected tool use"` with `is_error: true`. It is mapped to
+`status: "cancelled"` with `errorMessage: "user rejected the tool call"`, because
+the tool did not fail — the human declined it, and counting it as an error inflates
+the error total with a deliberate choice.
+
+### Interrupts
+
+The CLI writes an interrupt as a `user` record whose content is a text block
+starting `[Request interrupted by user`. Two forms occur (`…]` and
+`… for tool use]`), and they arrive **minutes** after the message they cancelled
+(18 minutes in one sample, 51 in another) — so they are deliberately *not* treated
+as prompts:
+
+- the span gets `role: "interrupt"`, which keeps it out of the turn-opening rule
+  (only `role: "user"` opens a turn);
+- the turn it belongs to is marked `status: "cancelled"` and gets
+  `attributes.interruptedAt`;
+- any tool call still open is closed **at the interrupt instant**, not left running
+  and not given an invented duration.
+
+### Turns
+
+The harness writes its own turn width as `type:"system"`, `subtype:"turn_duration"`,
+with `durationMs` and `messageCount`. Both are kept:
+
+| agentarena | Claude Code |
+| --- | --- |
+| `turn.end` | `max(last record in turn, start + durationMs)` |
+| `attributes.declaredDurationMs` | `durationMs` (the harness's number) |
+| `attributes.declaredMessageCount` | `messageCount` |
+| `attributes.durationMs` | the width actually drawn |
+
+The two differ by the file-write gap (tens of ms), which is why both are kept
+rather than one replacing the other: the declared number is a measurement of the
+turn, the record timestamps are measurements of the disk. A turn with no declared
+duration falls back to its last record, and says so by omitting the attribute.
+
+---
+
+## 4. What cannot be mapped
+
+| Claude Code concept | fate | why |
+| --- | --- | --- |
+| **Streaming / time-to-first-token** | **unmapped** | the format records only when a block was persisted. No token timings exist anywhere in the file. `usage` gives totals, not a curve. |
+| **Cost** | **unmapped** | no dollar figures are written. `trace.totals.cost` stays 0; tokens are mapped, price is not (and must not be invented from a price table that changes). |
+| **`isSidechain` (subagent) transcripts** | collapsed to one `custom` span | the sidechain records are in the same file, but their branch is not reconstructible: the observed samples had `isSidechain:false` on every record, and the subagent's own records live in `<sessionId>/` which this adapter does not read. One span records "N sidechain records, unmapped" instead of pretending. |
+| **`attachment` injected context** | no span; counted on the root | skill listings, deferred-tool deltas and edit notices have no duration and no outcome, so a span would be a zero-width decoration. Their types and counts go on the root span's `attributes.injectedContext`, because they do inflate the next request's input tokens. |
+| **`file-history-snapshot` / `queue-operation` / `mode` / `permission-mode` / `last-prompt`** | dropped | bookkeeping. `last-prompt` duplicates a prompt; the rest have no conversation content. Counted in `skipped`, never emitted as `unknown` spans. |
+| **`requestId`** | attribute only | it identifies an API call, not a unit of work. Useful in the detail panel, not as a span. |
+| **Thinking blocks' duration** | zero-width | no timing exists. Content is preserved (truncated at 4000 chars), width is 0, and the position is the message start — the same rule as the pi adapter, so the two harnesses render comparably. |
+| **Git branch / CLI version / entrypoint** | root-span attributes | not spans, but they explain a run's behaviour and cost nothing to keep. |
+
+### What is marked unknown, and why
+
+**`trace.source.harness` is `"unknown"`.** The schema's `TraceSource.harness` is a
+closed union — `"pi" | "arena" | "otel" | "unknown"` — and has no member for a
+second harness. Rather than widen the schema (which would be a contract change
+touching the viewer, both servers and their fixtures), the adapter:
+
+- keeps `source.harness: "unknown"`, which every consumer already accepts;
+- puts the real harness on the root span as `attributes.harness: "claude-code"`,
+  `tags: ["harness:claude-code"]`, and a `harnessNote` explaining the compromise.
+
+**This is the one place the mapping is worse than it should be.** A viewer cannot
+tell Claude Code from Gemini from a hand-built trace by looking at `source`. The
+honest fix is a schema change — `harness: string` with the four current values as
+constants, or an open enum plus a `known` list — and it is a small, mechanical PR
+this adapter deliberately did not make, because the task was to prove a second
+harness can be shown *without* touching the existing paths.
+
+**Unparseable lines** are skipped and reported once as a `TraceIssue`
+(`missing-timestamp`, "N unparseable line(s) skipped"), never silently dropped.
+A live session's torn final line is held back by the reader, so it produces no
+issue at all — an issue that fires on every poll of a live file would be noise.
+
+---
+
+## 5. Delivery: polling, not `fs.watch`, and the push endpoint
+
+**Polling at 250ms.** `fs.watch` on Linux reports `rename` for the atomic replace
+the CLI performs, and gives no promise about how much of the last line has landed.
+A stat poll per file plus an incremental byte-offset reader is simpler to reason
+about and cheaper: a quiet file costs one `stat`.
+
+**Incremental reading.** `readChunk` returns only whole lines and advances by
+**bytes**, keeping the torn tail for the next pass. Advancing by characters (the
+obvious bug) re-reads every line containing a multi-byte character forever; there
+is a test with Japanese text and an em dash for exactly that.
+
+**`POST /api/runs`,** with a whole trace. The live endpoints allocate their own id
+per start (`live_<time>_<rand>`), so a watcher that restarts — or follows three
+sessions at once — would leave duplicate runs of one session in the sidebar. The
+trace id here is derived from the session id, so republication is an upsert and a
+restart does not duplicate anything. Both servers already implement the route, so
+the adapter required **no server change**.
+
+**Dedupe.** A file whose byte offset did not move is not re-adapted or re-POSTed;
+the last delivered trace id is remembered per follower. Without this, a 250ms poll
+re-posts the same span tree four times a second.
+
+---
+
+## 6. Proof
+
+Run against a real transcript from this machine
+(`~/.claude/projects/-home-haojunsecondbrain-second-brain/8d8476c7-….jsonl`,
+1.0MB, 141 conversation records spanning 2h47m):
+
+```
+$ node packages/claude-trace/dist/cli.js show --root ~/.claude/projects
+Run migration command with second brain reference
+  spans     141  agent:1 message:10 llm:69 tool:61
+  span wall 10018.7s  trace 10018.745s
+  totals    141 spans, 69 llm, 61 tools, 2 errors, 4525913 tokens, busy 5458.9s
+
+$ node packages/claude-trace/dist/cli.js show --root ~/.claude/projects \
+    --session ff0c44da-28a0-47db-af43-574b5c0e8f0e     # second sample
+Plan migration from nanoclaw to hermes agent
+  spans     49  agent:1 message:6 llm:19 tool:23
+  span wall 3865.5s
+  totals    49 spans, 19 llm, 23 tools, 1 errors, 1043808 tokens, busy 431.4s
+```
+
+Across all 14 transcripts: 11 one-shot branch-naming sessions of 3 spans each, and
+three real sessions of 141/49/41 spans. 101 tool spans, 0 zero-width, 0 unresolved
+parent ids.
+
+- 69 steps from 249 assistant records: 3.6 records per message, which is the
+  block-per-record split being grouped correctly.
+- 61 tool spans, 58 with results and 3 closed by an interrupt or left running with
+  a `missing-timestamp` issue.
+- `busyMs` 5458.9s against `durationMs` 10018.8s: the difference is the human
+  thinking between prompts, which is the point of the union rule.
+
+Against the real server (`agentarena/target/debug/agentarena --serve --data-dir
+/tmp/aa-data --port 4477`, Rust binary, empty data dir), one `watch --once` pass
+over `~/.claude/projects` published 14 traces, 0 errors, and `GET /api/runs`
+returned all 14 with plausible totals — the 141-span run reports 69 llm, 61 tools,
+2 errors, 4,525,913 tokens, 5458.9s busy against 10018.7s wall. A second identical
+pass published 14 again and the store still held **14** files: republication is an
+upsert, so a watcher restart cannot duplicate a session in the sidebar.
+
+The push path is also covered by `test/watch.test.ts`, which stands up a real
+`POST /api/runs` stub and asserts that a projects root of three sessions produces
+three traces, that an unchanged file is not re-posted, that an appended file is
+re-posted under the **same** id, and that a refused POST is counted rather than
+swallowed.
+
+---
+
+## 7. Adding the next harness
+
+`discover.ts` is the only harness-specific I/O. For Codex CLI or Gemini CLI:
+
+1. write a `raw.ts` for their record shape (or reuse this one if it is close);
+2. write the four passes in `adapt.ts` against their turn/tool concepts;
+3. keep `watch.ts` verbatim — it only needs a `listTranscripts`-shaped function
+   and a `followTranscript`;
+4. add the file's format quirks to this document's §3 table as **verified counts**.
+
+The rule that made this adapter trustworthy: every claim in §3 was checked against
+a real file before it was written down, and the three claims that turned out to be
+wrong — llm width, interrupt gaps, and tool start times — are recorded here with
+the outliers that exposed them. All three were found by reading spans that looked
+implausible on a real transcript, not by reading the code again.
