@@ -127,3 +127,52 @@ Notes on the numbers:
 Remaining, deliberately not fixed: O4 (shape drift, additive), O6 (TUI panic hook),
 the NICE list, and the `orca.rs`/`turns.ts` duplication, which wants a workspace root
 and is a refactor rather than a review fix.
+
+---
+
+## Merge log (authorized after review)
+
+Order as reviewed — #3 → #5 → #2 → #9 — regular merges, each gated on green CI
+before the next. All five SHAs are on main at `735e7e0`.
+
+| # | Merge commit | What landed |
+|---|---|---|
+| 1 | `4e90d19` | PR #3 — round 1, ten iterations. **First green CI on this repo since the arena package landed** (O1). |
+| 2 | `e164ae5` | PR #5 — round 2, eight iterations. Merged into its stacked base `agentarena/self-improve`. |
+| 3 | `4bdc00c` | PR #10 (opened during the merge) — lands the combined #3+#5 lineage on main. |
+| 4 | `16d2c89` | PR #2 — the Rust PoC, with the incremental-reader fixes. |
+| 5 | `735e7e0` | PR #9 — the core + `--serve`, retargeted to main after its base merged. |
+
+Three conflicts needed resolving, none of them semantic:
+
+- **#5 vs main** — #3 and #5 independently carried the *same* adapter fix, so the
+  hunks collided. The `adapt.ts` change is byte-identical on both sides; only two
+  comment blocks in `server.ts` differed. `server.test.ts` needed both suites kept
+  (#5's delete-failure suite and main's derived-totals test) → 43 → 44 tests.
+- **#9 vs main** — `rust-poc/src/session.rs` and `tests/incremental.rs` were
+  add/add because both branches created them independently; main's copies carry
+  the reviewed fixes, so those win. `packages/schema/src/index.ts` needed both
+  sides' exports (turns + the four loop-bound symbols).
+
+### A defect that only CI could find
+
+#5's suite was green locally and **failed in CI**: `apps/viewer` was the one
+tested package without a `resolve.alias` for `@agentarena/schema`, so its
+timeline suite depended on a `dist/` from an earlier build. CI runs
+`typecheck → test → build`, so no `dist/` exists at test time. Fixed with
+`apps/viewer/vitest.config.ts` following the convention every other package
+already documents ("so a clean clone can `pnpm test` without `pnpm build`
+first"). #3 passed only because it has no viewer tests.
+
+### Final state of main (`735e7e0`, verified on a fresh clone)
+
+| Gate | Result |
+|---|---|
+| `pnpm typecheck` | 5/5 Done |
+| `pnpm test` | **216** (80+34+36+22+44) |
+| `pnpm build` | exit 0 |
+| `cargo test` | **85** (51 core + 22 bin + 12 poc) |
+| CI on main | green on every merge |
+
+Left unfixed as agreed: O4 (additive shape drift), O6 (TUI panic hook), the NICE
+list, and the `orca.rs` duplication, which wants a workspace root.
