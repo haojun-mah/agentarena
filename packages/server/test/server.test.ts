@@ -536,3 +536,66 @@ describe("saving a run is atomic", () => {
     expect(JSON.parse(raw).spans).toHaveLength(20);
   });
 });
+
+describe("live span close patches", () => {
+  it("merges a close patch into the span instead of replacing it", async () => {
+    // `RunSink.close(id, patch)` posts `{id, end, status}` -- three fields, no
+    // kind/name/start. Storing that as a whole span blanked the span; a field
+    // check then rejected it. Both endings lost the close.
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "patched" }));
+    const runId: string = started.body.runId;
+    const opened = span({ id: "llm-1", kind: "llm", name: "gpt", start: 1000, end: 1000, status: "running" });
+    opened.end = null;
+    await json(`/api/runs/${runId}/spans`, post(`/api/runs/${runId}/spans`, opened));
+    const patched = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, { id: "llm-1", end: 2500, status: "ok" }),
+    );
+    expect(patched.status).toBe(202);
+    expect(patched.body.accepted).toBe(1);
+    await json("/api/runs/live/finish", post("/api/runs/live/finish", { runId }));
+
+    const loaded = await json(`/api/runs/${runId}`);
+    const saved = loaded.body.trace.spans;
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ id: "llm-1", kind: "llm", name: "gpt", start: 1000, end: 2500, status: "ok" });
+    expect(loaded.body.trace.totals.llmCalls).toBe(1);
+    expect(loaded.body.trace.totals.busyMs).toBe(1500);
+    expect(loaded.body.trace.issues).toEqual([]);
+  });
+
+  it("still rejects a patch that names no known span and is not a span", async () => {
+    const started = await json("/api/runs/live/start", post("/api/runs/live/start", { name: "bad" }));
+    const runId: string = started.body.runId;
+    const response = await json(
+      `/api/runs/${runId}/spans`,
+      post(`/api/runs/${runId}/spans`, { id: "ghost", end: 9, status: "ok" }),
+    );
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("invalid_span");
+    expect(response.body.message).toContain("ghost");
+  });
+});
+
+describe("runs stored without derived totals", () => {
+  it("lists a thin trace with recomputed totals instead of undefined", async () => {
+    // `POST /api/runs` accepts any object with a spans array, so a trace from
+    // another harness arrives without `totals`. The sidebar reads
+    // `run.totals.durationMs` straight off the list, which crashed on
+    // undefined; skipping the run was the other wrong answer.
+    const thin = {
+      id: "thin-1",
+      name: "thin",
+      startedAt: 1000,
+      spans: [span({ id: "s1", start: 1000, end: 1500, kind: "tool" })],
+    };
+    const created = await fetch(`${server.url}/api/runs`, post("/api/runs", thin));
+    expect(created.status).toBe(201);
+    const listed = await json("/api/runs");
+    const run = (listed.body.runs as any[]).find((item) => item.id === "thin-1");
+    expect(run).toBeDefined();
+    expect(run.totals.spanCount).toBe(1);
+    expect(run.totals.toolCalls).toBe(1);
+    expect(run.totals.durationMs).toBe(500);
+  });
+});

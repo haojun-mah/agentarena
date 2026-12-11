@@ -179,7 +179,7 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
         sendJson(res, 400, { error: "invalid_trace", message: problem });
         return;
       }
-      await saveTrace(runsDir, trace);
+      await saveTrace(runsDir, withTotals(trace));
       broadcast(clients, { type: "run_saved", runId: trace.id });
       sendJson(res, 201, { id: trace.id });
       return;
@@ -237,20 +237,32 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
       }
       const payload = await readJson<Span | Span[]>(req);
       const spans = Array.isArray(payload) ? payload : [payload];
+      // A span closes by POSTing only the fields that changed
+      // (`{id, end, status}`), which is exactly what `packages/arena/src/cli.ts`
+      // sends and what `RunSink.close(id, patch)` documents. Storing that
+      // fragment as a whole span replaced the span it named, so every live run
+      // saved with `end: null` and `status: "running"` -- and once the check
+      // below started validating field types, the close was rejected outright
+      // with `has no string name`. The patch is merged into the span it names;
+      // an unknown id still inserts, so a first post works either way.
+      const merged = spans.map((span) => run.merge(span));
       // Validate the whole batch before storing any of it: a caller that gets
       // "400 invalid_span at index 1" can fix its recorder, but a caller whose
       // batch half-landed has to guess. This is also the boundary a third-party
       // harness posts to, and a span with no id does not merely look odd -- it
       // collides on the undefined key in buildForest, so the viewer shows the
-      // run as empty while the server had every span.
-      const problem = spanProblem(spans);
+      // run as empty while the server had every span. Validation runs on the
+      // merged span, so a close patch is judged by what it produces, not by the
+      // three fields it chose to send.
+      const problem = spanProblem(merged);
       if (problem) {
         sendJson(res, 400, { error: "invalid_span", message: problem });
         return;
       }
-      for (const span of spans) run.addSpan({ ...span, traceId: run.trace.id });
-      broadcast(clients, { type: "spans", runId: id, spans });
-      sendJson(res, 202, { accepted: spans.length });
+      const stored = merged as Span[];
+      for (const span of stored) run.addSpan(span);
+      broadcast(clients, { type: "spans", runId: id, spans: stored });
+      sendJson(res, 202, { accepted: stored.length });
       return;
     }
 
@@ -338,6 +350,18 @@ class LiveRun {
     };
   }
 
+  /**
+   * The span a posted payload describes: the stored span when the id is known,
+   * with the payload's fields laid over it, otherwise the payload itself as a
+   * new span. This is what makes `close(id, patch)` mean what its name says.
+   */
+  merge(patch: unknown): unknown {
+    const candidate = (patch ?? {}) as Partial<Span>;
+    const existing = typeof candidate.id === "string" ? this.spanIndex.get(candidate.id) : undefined;
+    const base = existing ?? {};
+    return { ...base, ...candidate, traceId: this.trace.id };
+  }
+
   addSpan(span: Span): void {
     this.spanIndex.set(span.id, span);
     this.trace.spans = [...this.spanIndex.values()];
@@ -383,7 +407,7 @@ async function listRuns(runsDir: string): Promise<{ runs: RunSummary[]; unreadab
     if (!file.endsWith(".json")) continue;
     try {
       const text = await readFile(join(runsDir, file), "utf8");
-      const trace = JSON.parse(text) as Trace;
+      const trace = withTotals(JSON.parse(text) as Trace);
       summaries.push({
         id: trace.id,
         name: trace.name,
@@ -429,7 +453,7 @@ async function loadRun(runsDir: string, id: string): Promise<LoadResult> {
     return { problem: "unreadable", message: `could not read ${file}: ${(error as Error).message}` };
   }
   try {
-    return { trace: JSON.parse(text) as Trace };
+    return { trace: withTotals(JSON.parse(text) as Trace) };
   } catch (error) {
     return { problem: "unreadable", message: `could not parse ${file}: ${(error as Error).message}` };
   }
@@ -473,6 +497,20 @@ async function saveTrace(runsDir: string, trace: Trace): Promise<void> {
     await rm(temp, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+/**
+ * A trace with derived totals filled in when the file did not carry them.
+ *
+ * `POST /api/runs` stores anything with a `spans` array, so a trace can arrive
+ * from another harness -- or from an older build -- with no `totals` at all.
+ * Both the sidebar (`run.totals.spanCount`) and the top bar
+ * (`trace.totals.durationMs`) read the field directly, so a missing object was
+ * a crash, not a cosmetic gap. Recomputing from the spans is what the field
+ * means; a trace that already carries totals is returned untouched.
+ */
+function withTotals(trace: Trace): Trace {
+  return trace.totals ? trace : refreshTrace(trace);
 }
 
 function safeName(id: string): string {
