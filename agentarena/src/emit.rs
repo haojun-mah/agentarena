@@ -15,7 +15,8 @@
 //!
 //! Re-posting a trace with the same `id` replaces it, which is how an emitter
 //! that grows a run over time stays correct: keep the accumulated trace in a
-//! file, append the new span, emit again. See `scripts/prove-push.sh`.
+//! file, append the new span, emit again. See `scripts/prove-push.mjs`, which is
+//! a whole non-pi session driven through this command and then read back.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -74,7 +75,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
         return Ok(());
     }
 
-    let (status, text) = send(&host, port, &request)?;
+    // A recorder runs in a harness's foreground: if the server is not up, the
+    // one thing it needs to read is what to do about it, not `Os { code: 111 }`.
+    let (status, text) = send(&host, port, &request).map_err(|error| {
+        io::Error::other(format!(
+            "cannot reach the trace server at {url} ({error}); start one with \
+             `agentarena --serve --port {port}` or pass --url"
+        ))
+    })?;
     if !(200..300).contains(&status) {
         return Err(io::Error::other(failure_message(status, &text)));
     }
@@ -266,6 +274,26 @@ fn failure_message(status: u16, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A harness's first failure mode is "the server is not running". The raw
+    /// `Os { code: 111, kind: ConnectionRefused }` that produces is unreadable at
+    /// exactly the moment someone is integrating, so the message names the URL
+    /// and the command that fixes it.
+    #[test]
+    fn an_unreachable_server_says_how_to_start_one() {
+        // Port 1 on loopback: no server, no root needed to be refused.
+        let error = run(&[
+            "{\"id\":\"unreachable\",\"spans\":[]}".to_string(),
+            "--url".to_string(),
+            "http://127.0.0.1:1".to_string(),
+        ])
+        .expect_err("nothing listens on port 1");
+        let text = error.to_string();
+        assert!(text.contains("http://127.0.0.1:1"), "names the URL it tried: {text}");
+        assert!(text.contains("--serve"), "names the fix: {text}");
+        assert!(!text.contains("Os {"), "and does not leak the raw io::Error: {text}");
+    }
+
     use crate::serve::{serve_on, ServeOptions};
     use serde_json::json;
     use std::path::Path;
@@ -486,11 +514,8 @@ mod tests {
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
         );
-        match send(host, port, request.as_bytes()) {
-            Ok(answer) => answer,
-            // Before the server binds, a refused connection is the honest
-            // answer for "not healthy yet".
-            Err(_) => (0, String::new()),
-        }
+        // Before the server binds, a refused connection is the honest answer
+        // for "not healthy yet".
+        send(host, port, request.as_bytes()).unwrap_or((0, String::new()))
     }
 }

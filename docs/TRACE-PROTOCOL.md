@@ -219,10 +219,8 @@ Two rules of thumb that follow from the model:
 - **One id per session, for the session's whole life.** The id is the file name
   and the sidebar row; changing it mid-session splits one run into two.
 
-If the server is not running, an emit fails and *nothing else does*: the run
-stays whatever you last sent. Keep emitting; a later emit lands the whole trace,
-because the payload is cumulative.
-
-A run with `endedAt: null` is a run in progress. That is the *only* difference
-between a finished run and a live one from the store's point of view, so an
-emitter that never sets `endedAt` leaves a run that looks busy forever.
+If the server is not running, an emit fails and nothing else does: the run stays
+whatever you last sent, and a later emit lands the whole trace. A run with
+`endedAt: null` is a run in progress — the only difference the store draws
+between live and finished — so an emitter that never sets it leaves a run that
+looks busy forever.

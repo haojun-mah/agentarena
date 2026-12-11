@@ -21,9 +21,8 @@ writing the emitter.
 ## What to send
 
 A **run** is one session: an id, a name, and a flat list of **spans** linked by
-`parentId`. The payload is cumulative — send the whole trace every time; the same
-`id` replaces the run. That is the live-capture model: keep the trace, append,
-emit.
+`parentId`. The payload is cumulative — send the whole trace every time, and the
+same `id` replaces the run. Keep the trace, append, emit.
 
 Required: `id` (letters, digits, `.`, `-`, `_`, ≤160 chars) and `spans`, where
 each span needs an `id` and a numeric `start`. Optional: everything else. Omit
@@ -51,8 +50,8 @@ number at session end.
 ```
 
 Kinds: `agent`, `llm`, `tool`, `thinking`, `message`, `retrieval`, `embedding`,
-`loop`, `node`, `error`, `custom`. Statuses: `ok`, `error`, `running`,
-`pending`, `cancelled`. Times are **epoch milliseconds**.
+`loop`, `node`, `error`, `custom`. Status: `ok`, `error`, `running`, `pending`,
+`cancelled`. Times are **epoch milliseconds**.
 
 ## The one-liner
 
@@ -63,16 +62,14 @@ $ agentarena emit "$JSON" --id my-run             # when the payload has no id
 r1                                                 # prints the run id
 ```
 
-`--url` defaults to `http://127.0.0.1:4477` or `$AGENTARENA_URL`. Exit code 1
-means the server refused it, and stderr carries the server's own message
-(`trace.id must be a non-empty string`). `--dry-run` prints the request instead.
-
-No binary? The same call with `curl`:
+`--url` defaults to `http://127.0.0.1:4477` or `$AGENTARENA_URL`. Exit code 1 and
+stderr carry the server's own complaint (`trace.id must be a non-empty string`).
+`--dry-run` prints the request instead. No binary? This is a complete
+integration on its own:
 
 ```console
 $ curl -sS -X POST http://127.0.0.1:4477/api/runs \
     -H 'content-type: application/json' -d @trace.json
-{"id":"my-harness-001"}
 ```
 
 Emit must never be on the critical path: if it fails, log and continue. The
@@ -94,9 +91,9 @@ payload is cumulative, so the next successful emit lands everything.
 
 ## Worked example: a shell recorder
 
-No SDK, no binary — a bash loop that keeps one JSON file and re-emits it. This
-is the shape the proof run in `scripts/prove-push.mjs` drives, through the real
-`agentarena emit`.
+No SDK: a bash loop that keeps one JSON file and re-emits it. Swap `agentarena
+emit` for the `curl` above and the script has no dependency but `jq`. This is the
+shape `scripts/prove-push.mjs` drives.
 
 ```bash
 #!/usr/bin/env bash

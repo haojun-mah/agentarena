@@ -737,18 +737,41 @@ fn lenient_trace(mut value: Value) -> Result<Trace, String> {
         trace = refresh_trace(trace);
     }
     let derived = compute_totals(&trace.spans, Some(trace.started_at), trace.ended_at);
-    trace.totals = TraceTotals {
-        span_count: sent_keys.span_count.then_some(sent.span_count).unwrap_or(derived.span_count),
-        llm_calls: sent_keys.llm_calls.then_some(sent.llm_calls).unwrap_or(derived.llm_calls),
-        tool_calls: sent_keys.tool_calls.then_some(sent.tool_calls).unwrap_or(derived.tool_calls),
-        errors: sent_keys.errors.then_some(sent.errors).unwrap_or(derived.errors),
-        input_tokens: sent_keys.input_tokens.then_some(sent.input_tokens).unwrap_or(derived.input_tokens),
-        output_tokens: sent_keys.output_tokens.then_some(sent.output_tokens).unwrap_or(derived.output_tokens),
-        total_tokens: sent_keys.total_tokens.then_some(sent.total_tokens).unwrap_or(derived.total_tokens),
-        cost: sent_keys.cost.then_some(sent.cost).unwrap_or(derived.cost),
-        duration_ms: sent_keys.duration_ms.then_some(sent.duration_ms).unwrap_or(derived.duration_ms),
-        busy_ms: sent_keys.busy_ms.then_some(sent.busy_ms).unwrap_or(derived.busy_ms),
-    };
+    // Start from the derived numbers and put back every one the producer
+    // actually stated. Written out rather than folded into a table so the ten
+    // field names are greppable against `TraceTotals`.
+    let mut totals = derived;
+    if sent_keys.span_count {
+        totals.span_count = sent.span_count;
+    }
+    if sent_keys.llm_calls {
+        totals.llm_calls = sent.llm_calls;
+    }
+    if sent_keys.tool_calls {
+        totals.tool_calls = sent.tool_calls;
+    }
+    if sent_keys.errors {
+        totals.errors = sent.errors;
+    }
+    if sent_keys.input_tokens {
+        totals.input_tokens = sent.input_tokens;
+    }
+    if sent_keys.output_tokens {
+        totals.output_tokens = sent.output_tokens;
+    }
+    if sent_keys.total_tokens {
+        totals.total_tokens = sent.total_tokens;
+    }
+    if sent_keys.cost {
+        totals.cost = sent.cost;
+    }
+    if sent_keys.duration_ms {
+        totals.duration_ms = sent.duration_ms;
+    }
+    if sent_keys.busy_ms {
+        totals.busy_ms = sent.busy_ms;
+    }
+    trace.totals = totals;
     Ok(trace)
 }
 
