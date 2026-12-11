@@ -840,7 +840,7 @@ impl LiveRun {
             started_at: now,
             ended_at: None,
             source: TraceSource {
-                harness: Harness::Arena,
+                harness: Harness::arena(),
                 file: None,
                 session_id: None,
             },
@@ -1137,7 +1137,7 @@ mod tests {
             started_at: 1_000,
             ended_at: Some(2_000),
             source: TraceSource {
-                harness: Harness::Arena,
+                harness: Harness::arena(),
                 file: None,
                 session_id: None,
             },

@@ -271,23 +271,99 @@ impl LinkKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Harness {
-    Pi,
-    Arena,
-    Otel,
-    Unknown,
-}
+/// Which harness produced a trace.
+///
+/// A validated string, not a closed enum, for the same reason the TypeScript
+/// `TraceSource.harness` is: every new adapter would otherwise need a schema
+/// change here, in `packages/schema`, and in the viewer at once, and a trace
+/// naming a harness this build has not heard of would be refused at ingest —
+/// which is what happened when `claude-trace` posted `"claude-code"` and this
+/// server answered `400 invalid_trace`, while the same trace under `"unknown"`
+/// was stored fine.
+///
+/// Deserialization is deliberately lenient in the same way `readableTrace` is:
+/// a name that is not usable (empty, over-long, control characters, surrounding
+/// space) becomes `Unknown` rather than failing the whole trace. The node server
+/// stores such a trace, so refusing it here would be a parity break — and a bad
+/// label is not a reason to lose a session's spans.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Harness(String);
 
 impl Harness {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Harness::Pi => "pi",
-            Harness::Arena => "arena",
-            Harness::Otel => "otel",
-            Harness::Unknown => "unknown",
+    /// Names this build recognises. Any other valid name is still accepted.
+    pub const KNOWN: [&'static str; 5] = ["pi", "arena", "otel", "claude-code", "unknown"];
+
+    pub fn pi() -> Self {
+        Harness("pi".to_string())
+    }
+    pub fn arena() -> Self {
+        Harness("arena".to_string())
+    }
+    pub fn otel() -> Self {
+        Harness("otel".to_string())
+    }
+    pub fn unknown() -> Self {
+        Harness("unknown".to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A name a stored trace may carry: non-empty, bounded, no surrounding space,
+    /// and only the characters a label needs. Mirrors `isHarnessName` in
+    /// `packages/schema/src/types.ts` — the two must agree, because the same
+    /// field is written by the adapters and validated on both servers.
+    pub fn is_valid_name(value: &str) -> bool {
+        if value.is_empty() || value.len() > 64 {
+            return false;
         }
+        if value.trim() != value {
+            return false;
+        }
+        value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':' || c == '-')
+    }
+
+    /// The declared name when it is usable, `Unknown` otherwise.
+    pub fn parse(value: &str) -> Self {
+        if Self::is_valid_name(value) {
+            Harness(value.to_string())
+        } else {
+            Self::unknown()
+        }
+    }
+}
+
+impl Default for Harness {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl std::fmt::Display for Harness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for Harness {
+    fn from(value: &str) -> Self {
+        Harness::parse(value)
+    }
+}
+
+impl Serialize for Harness {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Harness {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(Harness::parse(&name))
     }
 }
 
@@ -295,6 +371,12 @@ impl Harness {
 #[serde(rename_all = "camelCase")]
 pub struct TraceSource {
     /// Which harness or system produced this trace.
+    ///
+    /// `default` matches the node server, which repairs a missing source to
+    /// `{harness: "unknown"}` rather than rejecting the trace. Without it this
+    /// server answered 400 for a payload the other server stores, so the two
+    /// disagreed about whether a trace without a declared harness exists.
+    #[serde(default)]
     pub harness: Harness,
     /// Absolute path on disk, when the trace came from a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,7 +388,7 @@ pub struct TraceSource {
 
 impl Default for TraceSource {
     fn default() -> Self {
-        TraceSource { harness: Harness::Unknown, file: None, session_id: None }
+        TraceSource { harness: Harness::unknown(), file: None, session_id: None }
     }
 }
 
@@ -416,7 +498,7 @@ impl Trace {
         TraceSummary {
             id: self.id.clone(),
             name: self.name.clone(),
-            harness: self.source.harness.as_str().to_string(),
+            harness: self.source.harness.to_string(),
             started_at: self.started_at,
             ended_at: self.ended_at,
             totals: self.totals,

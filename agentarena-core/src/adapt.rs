@@ -733,7 +733,7 @@ pub fn adapt_session(raw: &RawSession, options: &AdapterOptions) -> AdaptedTrace
         started_at,
         ended_at: Some(last_time),
         source: TraceSource {
-            harness: Harness::Pi,
+            harness: Harness::pi(),
             file: options.file.clone(),
             session_id: Some(session_id),
         },
