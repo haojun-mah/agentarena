@@ -213,6 +213,11 @@ fn parents_tool_results_under_the_assistant_that_requested_them() {
     assert!(has_read_call);
 }
 
+/// The fixture predates `message.durationMs` on tool results, so this is the
+/// fallback path: with no declared duration the span runs from the owning
+/// message's request instant to the result. Real traffic carries the field (see
+/// `places_a_tool_span_by_its_declared_duration`), and there this 7 s width is
+/// exactly the bug -- it is the model's 5 s of generation plus a 40 ms tool.
 #[test]
 fn computes_real_tool_durations_from_request_to_result() {
     let (trace, _) = adapted();
@@ -220,6 +225,67 @@ fn computes_real_tool_durations_from_request_to_result() {
     assert_eq!(bash.start, 1767225605000);
     assert_eq!(bash.end, Some(1767225612000));
     assert_eq!(bash.end.unwrap() - bash.start, 7000);
+    assert_eq!(bash.attributes.as_ref().unwrap().get("durationMs"), None);
+}
+
+/// Shaped like a real session: the model generates for 5 s, its tool call runs
+/// for 40 ms. Measured on recorded traffic, 1,019 of 1,019 tool spans overlapped
+/// their llm parent and the median tool read 5,695 ms for a 51 ms tool, because
+/// the start was the request instant. Must match the TypeScript test of the same
+/// name in `packages/pi-trace/test/adapt.test.ts`.
+#[test]
+fn places_a_tool_span_by_its_declared_duration() {
+    let realtime = RawSession {
+        header: Some(header()),
+        entries: vec![
+            serde_json::json!({
+                "type": "message", "id": "r1", "parentId": null,
+                "timestamp": "2026-01-01T00:00:02.000Z",
+                "message": { "role": "user", "content": "run the tests", "timestamp": 1767225602000_i64 }
+            }),
+            serde_json::json!({
+                "type": "message", "id": "r2", "parentId": "r1",
+                "timestamp": "2026-01-01T00:00:07.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "toolCall", "id": "c1", "name": "bash",
+                                  "arguments": { "command": "pnpm test" } }],
+                    "api": "anthropic-messages", "provider": "anthropic",
+                    "model": "claude-sonnet-4-5", "stopReason": "toolUse",
+                    "usage": { "input": 900, "output": 50, "totalTokens": 950 },
+                    "timestamp": 1767225602000_i64, "durationMs": 5000
+                }
+            }),
+            serde_json::json!({
+                "type": "message", "id": "r3", "parentId": "r2",
+                "timestamp": "2026-01-01T00:00:07.040Z",
+                "message": {
+                    "role": "toolResult", "toolCallId": "c1", "toolName": "bash",
+                    "content": [{ "type": "text", "text": "all tests pass" }],
+                    "isError": false, "timestamp": 1767225607040_i64, "durationMs": 40
+                }
+            }),
+        ],
+        bad_lines: Vec::new(),
+    };
+    let trace = adapt_session(&realtime, &AdapterOptions { file: None, trace_id: None }).trace;
+    let tool = find(&trace, "bash").expect("tool span");
+    let llm = trace
+        .spans
+        .iter()
+        .find(|s| s.kind == SpanKind::Llm)
+        .expect("llm span");
+
+    // The tool is as wide as the tool ran, and its declared duration is kept.
+    assert_eq!(tool.end.unwrap() - tool.start, 40);
+    assert_eq!(
+        tool.attributes.as_ref().unwrap().get("durationMs"),
+        Some(&serde_json::json!(40))
+    );
+    // It sits inside its llm parent, which keeps its own 5 s width.
+    let overlap = llm.end.unwrap().min(tool.end.unwrap()) - llm.start.max(tool.start);
+    assert!(overlap <= 0, "tool overlaps its llm parent by {overlap}ms");
+    assert_eq!(llm.end.unwrap() - llm.start, 5000);
 }
 
 #[test]

@@ -298,15 +298,27 @@ pub fn adapt_session(raw: &RawSession, options: &AdapterOptions) -> AdaptedTrace
                             .as_ref()
                             .and_then(|id| tool_call_owners.get(id))
                             .cloned();
-                        // A tool runs after its assistant message was issued;
-                        // message.timestamp is that request instant, which is the
-                        // earliest defensible start.
-                        let start_at = match &owner {
-                            Some((_, owner_message, _)) => owner_message
-                                .get("timestamp")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(entry_timestamp),
-                            None => entry_timestamp,
+                        // A toolResult carries its own `durationMs` -- the time
+                        // the tool actually ran. Use it to place the start. The
+                        // old fallback (the owning assistant message's request
+                        // instant) made every tool span as wide as the model's
+                        // generation plus the tool: on real traffic the median
+                        // tool span read 5.7 s for a 51 ms tool, and all 1,019
+                        // tool spans of one session overlapped their llm parent.
+                        // The fallback stays for files that predate the field.
+                        let declared_ms = message
+                            .get("durationMs")
+                            .and_then(Value::as_i64)
+                            .filter(|d| *d >= 0);
+                        let start_at = match declared_ms {
+                            Some(duration) => entry_timestamp.saturating_sub(duration),
+                            None => match &owner {
+                                Some((_, owner_message, _)) => owner_message
+                                    .get("timestamp")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(entry_timestamp),
+                                None => entry_timestamp,
+                            },
                         };
                         let owner_span = owner.as_ref().map(|(span_id, _, _)| span_id.clone());
                         let is_error =
@@ -328,6 +340,11 @@ pub fn adapt_session(raw: &RawSession, options: &AdapterOptions) -> AdaptedTrace
                             "resultBytes".into(),
                             json!(byte_length_of(message.get("content"))),
                         );
+                        // Keep the declared duration next to the derived width so
+                        // a reader can tell a measured span from an estimated one.
+                        if let Some(duration) = declared_ms {
+                            attrs.insert("durationMs".into(), json!(duration));
+                        }
 
                         let span = Span {
                             id: span_id_for(entry, &trace_id, "tool", Some(entry_pos)),

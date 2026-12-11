@@ -256,3 +256,90 @@ describe("adaptSession edge cases", () => {
     expect(trace.issues.some((i) => i.code === "orphan-span")).toBe(true);
   });
 });
+
+/**
+ * The fixture above predates `message.durationMs` on tool results, so it only
+ * exercises the fallback. Real pi traffic carries the field on every assistant
+ * and every toolResult (`durationMs` present on 1,859/1,859 and 1,020/1,020
+ * messages of one recorded session), and there the old start -- the owning
+ * assistant message's *request* instant -- put every tool span on top of its
+ * llm parent: 1,019 of 1,019 tool spans overlapped, and the median tool read
+ * 5.7s wide for a 51ms tool. This fixture is shaped like that traffic.
+ */
+describe("tool spans placed by their declared duration", () => {
+  const realtimeEntries = [
+    {
+      type: "message",
+      id: "r1",
+      parentId: null,
+      timestamp: "2026-01-01T00:00:02.000Z",
+      message: {
+        role: "user",
+        content: "run the tests",
+        timestamp: 1767225602000,
+      },
+    },
+    {
+      // The model took 5.0s to generate; its request went out at 00:00:02.
+      type: "message",
+      id: "r2",
+      parentId: "r1",
+      timestamp: "2026-01-01T00:00:07.000Z",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "pnpm test" } }],
+        api: "anthropic-messages",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        stopReason: "toolUse",
+        usage: { input: 900, output: 50, totalTokens: 950 },
+        timestamp: 1767225602000,
+        durationMs: 5000,
+      },
+    },
+    {
+      // The tool itself ran for 40ms, finishing at 00:00:07.040.
+      type: "message",
+      id: "r3",
+      parentId: "r2",
+      timestamp: "2026-01-01T00:00:07.040Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "bash",
+        content: [{ type: "text", text: "all tests pass" }],
+        isError: false,
+        timestamp: 1767225607040,
+        durationMs: 40,
+      },
+    },
+  ];
+
+  const text = [header, ...realtimeEntries].map((e) => JSON.stringify(e)).join("\n");
+  const realtime = adaptSession(parseSessionText(text)!).trace;
+
+  it("draws a tool as wide as the tool ran, not as long as the model took", () => {
+    const tool = realtime.spans.find((s) => s.kind === "tool")!;
+    expect(tool.end! - tool.start).toBe(40);
+    expect(tool.attributes?.durationMs).toBe(40);
+  });
+
+  it("leaves the tool span inside its llm parent", () => {
+    const llm = realtime.spans.find((s) => s.kind === "llm")!;
+    const tool = realtime.spans.find((s) => s.kind === "tool")!;
+    const overlap = Math.min(llm.end!, tool.end!) - Math.max(llm.start, tool.start);
+    expect(overlap).toBeLessThanOrEqual(0);
+    // The llm keeps its own 5s width; the two are not the same measurement.
+    expect(llm.end! - llm.start).toBe(5000);
+  });
+
+  it("falls back to the request instant when a file predates durationMs", () => {
+    // The older fixture has no `durationMs` on its tool result; there the tool
+    // span still starts at the owning message's request instant, which is the
+    // 7s the legacy assertions above expect.
+    const legacy = adaptSession(parseSessionText(jsonl)!).trace;
+    const tool = legacy.spans.find((s) => s.kind === "tool" && s.name === "bash")!;
+    expect(tool.end! - tool.start).toBe(7000);
+    expect(tool.attributes?.durationMs).toBeUndefined();
+  });
+});
