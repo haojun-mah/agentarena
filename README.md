@@ -143,8 +143,9 @@ the first pass — is in [`docs/ADAPTER-CLAUDE-CODE.md`](docs/ADAPTER-CLAUDE-COD
 The short version: request latency is recoverable — an assistant record's
 `parentUuid` reaches the record that triggered the request, which recovers a
 median 7.6s per call over the naive block-to-block width (1.9s–111.6s measured) —
-while streaming time and cost are not, and the harness name is marked `unknown` in
-`source` because the schema's enum is closed.
+while streaming time and cost are not. The trace declares
+`source.harness: "claude-code"`, so the viewer can tell the two harnesses apart
+without a per-span attribute.
 
 ## Development
 

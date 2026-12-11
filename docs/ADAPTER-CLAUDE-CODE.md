@@ -93,7 +93,7 @@ Trace                                      ← one transcript file
 | `trace.cwd` | `cwd` on any record | not the directory name — that is lossy |
 | `trace.model` | `message.model` of the first assistant record | excludes `<synthetic>` |
 | `trace.startedAt` / `endedAt` | min/max record timestamp | `endedAt` recomputed from spans by the schema |
-| `trace.source.harness` | **`"unknown"`** | see §5 |
+| `trace.source.harness` | `"claude-code"` | see §5 — the name survives the schema |
 | root span `kind` | `agent` | the only span that is always present |
 
 ### Prompt → `message` turn
@@ -297,21 +297,32 @@ duration falls back to its last record, and says so by omitting the attribute.
 
 ### What is marked unknown, and why
 
-**`trace.source.harness` is `"unknown"`.** The schema's `TraceSource.harness` is a
-closed union — `"pi" | "arena" | "otel" | "unknown"` — and has no member for a
-second harness. Rather than widen the schema (which would be a contract change
-touching the viewer, both servers and their fixtures), the adapter:
+**What is genuinely unknown is the streaming and the money.** No record carries
+TTFT, per-token timing or cost, so none of those fields are invented; the spans
+carry the timings that do exist and `cost` stays 0. Everything else that could
+not be mapped is listed in the table above with its reason.
 
-- keeps `source.harness: "unknown"`, which every consumer already accepts;
-- puts the real harness on the root span as `attributes.harness: "claude-code"`,
-  `tags: ["harness:claude-code"]`, and a `harnessNote` explaining the compromise.
+**Nothing about the harness name is unknown any more.** It used to be: the
+schema's `TraceSource.harness` was a closed union — `"pi" | "arena" | "otel" |
+"unknown"` — with no member for a second harness, so this adapter said
+`"unknown"` and repeated the real name on the root span (PR #12). Opening that
+field was the follow-up it called for, and it is now a validated string in both
+implementations, so this adapter declares `source.harness: "claude-code"` and a
+reader can tell Claude Code from pi from a hand-built trace by looking at
+`source`, which is the field the sidebar shows.
 
-**This is the one place the mapping is worse than it should be.** A viewer cannot
-tell Claude Code from Gemini from a hand-built trace by looking at `source`. The
-honest fix is a schema change — `harness: string` with the four current values as
-constants, or an open enum plus a `known` list — and it is a small, mechanical PR
-this adapter deliberately did not make, because the task was to prove a second
-harness can be shown *without* touching the existing paths.
+The name is still repeated per span as `attributes.harness` /
+`tags: ["harness:claude-code"]`, because those are what a span filter reads.
+`attributes.harnessLabel` is the span-level copy; it is not a note about a
+compromise, just the same fact at a different altitude.
+
+**A name this build has never heard of is still carried.** `harness` accepts any
+valid label (≤ 64 characters of `[A-Za-z0-9_.:-]`, no surrounding space) on both
+servers, and an unusable one — empty, `"two words"`, a control character — becomes
+`"unknown"` rather than failing the trace: a bad label is not a reason to lose a
+session's spans. `KNOWN_HARNESSES` in `packages/schema/src/types.ts` and
+`Harness::KNOWN` in `agentarena-core/src/model.rs` list the names this build ships
+with; they are documentation, not an allow-list.
 
 **Unparseable lines** are skipped and reported once as a `TraceIssue`
 (`missing-timestamp`, "N unparseable line(s) skipped"), never silently dropped.
