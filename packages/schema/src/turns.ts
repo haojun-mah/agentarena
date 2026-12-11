@@ -50,8 +50,19 @@ export interface TurnTotals {
   parallelTools: number;
 }
 
-const USER_ROLES = new Set(["user"]);
+/** Roles that mean "a person typed this", including pi's attachment variant. */
+const USER_ROLES = new Set(["user", "user-with-attachments"]);
 const isStepKind = (kind: SpanKind): boolean => kind === "llm";
+
+/**
+ * Kinds whose spans can open a turn when no explicit user message exists.
+ *
+ * The Arena runner emits its `input` node as `kind: "message"` without a
+ * `role` attribute (`packages/arena/src/runner.ts` `kindOf`), so a role-only
+ * test finds no turn headers in an arena trace and the whole projection
+ * collapses to zero groups. A message span is a message either way.
+ */
+const TURN_KINDS = new Set<SpanKind>(["message"]);
 
 /**
  * Project spans into turn/step rows, depth-first in start order.
@@ -61,6 +72,23 @@ const isStepKind = (kind: SpanKind): boolean => kind === "llm";
  */
 export function buildTurnRows(spans: readonly Span[]): TurnRow[] {
   if (spans.length === 0) return [];
+
+  // Which span opens a turn. When the trace has explicit user messages they are
+  // the authority: the first one opens turn 1 and every later one opens another.
+  // When it has none (an arena run, which has no transcript) exactly ONE
+  // message-kind span opens turn 1, and the rest stay steps under it. The
+  // fallback has to pick one, not all: an LLM output is also a message span, and
+  // treating every message as a prompt turns one run into dozens of prompts.
+  const firstUser = spans
+    .filter((span) => span.kind === "message" && isUserMessage(span))
+    .sort((a, b) => a.start - b.start || a.id.localeCompare(b.id))[0];
+  const firstMessage = firstUser
+    ? undefined
+    : spans
+        .filter((span) => TURN_KINDS.has(span.kind))
+        .sort((a, b) => a.start - b.start || a.id.localeCompare(b.id))[0];
+  const opensTurn = (span: Span): boolean =>
+    firstUser ? span.kind === "message" && isUserMessage(span) : span.id === firstMessage?.id;
 
   const ordered = [...spans].sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
   const childrenOf = new Map<string, Span[]>();
@@ -109,7 +137,9 @@ export function buildTurnRows(spans: readonly Span[]): TurnRow[] {
   };
 
   for (const span of ordered) {
-    if (span.kind === "message" && isUserMessage(span)) {
+    // A turn header is a user message once the trace has one; before that (and
+    // in an arena trace, which has none) a message span is the turn's start.
+    if (opensTurn(span)) {
       if (emitted.has(span.id)) continue;
       emitted.add(span.id);
       turn += 1;
@@ -219,8 +249,35 @@ export function groupByTurn(rows: readonly TurnRow[]): Array<{ turn: TurnRow; ro
       out.push(current);
       continue;
     }
-    if (!current) continue;
+    if (!current) {
+      // Rows that precede any turn header (a trace with no message span at all,
+      // e.g. an imported OTel run) still need a home. Give them a synthetic
+      // turn 0 so the pane shows the work instead of a blank canvas behind a
+      // "0 turns" strip; `turn: 0` is how the projection already marks
+      // pre-prompt work.
+      current = {
+        turn: {
+          id: `turn-0:${row.id}`,
+          kind: "turn",
+          depth: 0,
+          turn: 0,
+          step: 0,
+          label: "(no user prompt)",
+          durationMs: 0,
+          start: row.start,
+          parallel: false,
+          ok: true,
+          children: 0,
+        },
+        rows: [],
+      };
+      out.push(current);
+    }
     current.rows.push(row);
+    if (current.turn.turn === 0) {
+      current.turn.children += 1;
+      if (row.start < current.turn.start) current.turn.start = row.start;
+    }
   }
   return out;
 }
@@ -233,17 +290,60 @@ export function groupByTurn(rows: readonly TurnRow[]): Array<{ turn: TurnRow; ro
  */
 export function maxChainDepth(trace: Trace): number {
   const byId = new Map(trace.spans.map((span) => [span.id, span]));
+  // Memoise per id. The obvious version walks every span to the root with a
+  // fresh Set, which is O(n * depth): 195 ms on a real 1,206-deep session and
+  // 24 s on an 8,000-span trace, paid on the main thread whenever a trace opens.
+  // Resolving each id once makes it O(n) and changes no result.
+  const depthOf = new Map<string, number>();
   let worst = 0;
-  for (const span of trace.spans) {
+
+  const resolve = (startId: string): number => {
+    const chain: string[] = [];
+    const onChain = new Set<string>();
+    let id = startId;
     let depth = 0;
-    let cursor: Span | undefined = span;
-    const seen = new Set<string>();
-    while (cursor?.parentId && !seen.has(cursor.id)) {
-      seen.add(cursor.id);
-      cursor = byId.get(cursor.parentId);
-      depth += 1;
+    for (;;) {
+      const known = depthOf.get(id);
+      if (known !== undefined) {
+        depth = known;
+        break;
+      }
+      const span = byId.get(id);
+      if (!span) {
+        depth = 0;
+        break;
+      }
+      // A root is depth 0; a span whose parent is missing is depth 1.
+      if (span.parentId === null) {
+        depthOf.set(id, 0);
+        depth = 0;
+        break;
+      }
+      if (onChain.has(id)) {
+        depth = 0;
+        break;
+      }
+      onChain.add(id);
+      chain.push(id);
+      const parent = byId.get(span.parentId);
+      if (!parent) {
+        depth = 0;
+        break;
+      }
+      id = parent.id;
     }
-    worst = Math.max(worst, depth);
+    // `chain` runs leaf → root; fill depths from the root end so every parent
+    // is already known when its child is assigned.
+    for (let i = chain.length - 1; i >= 0; i--) {
+      depth += 1;
+      depthOf.set(chain[i]!, depth);
+    }
+    return depthOf.get(startId) ?? 0;
+  };
+
+  for (const span of trace.spans) {
+    const depth = resolve(span.id);
+    if (depth > worst) worst = depth;
   }
   return worst;
 }

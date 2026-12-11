@@ -16,11 +16,11 @@
   --kind-retrieval: #4bb8d4;
   --kind-embedding: #56c2a8;
   --kind-thinking: #b58a5b;
-  --kind-message: #6b7d92;
+  --kind-message: #7f96b8;
   --kind-loop: #ffb454;
   --kind-node: #ff8a5b;
   --kind-error: #ff5c72;
-  --kind-custom: #6b7d92;
+  --kind-custom: #7f96b8;
 
   --ok: #3fbf8f;
   --warn: #ffb454;
@@ -274,6 +274,9 @@ pre,
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
+  /* A switch squeezed narrower than its four labels clips the last one and
+   * spills the rest past the bar; the title is the thing that may shrink. */
+  flex-shrink: 0;
 }
 
 .segmented button {
@@ -603,6 +606,43 @@ pre,
   color: var(--text-faint);
   font-size: 9px;
   text-align: center;
+}
+
+/* The caret is the turn's only expand control, so it is a real button: a bare
+   <span onClick> cannot be reached by keyboard or named by a screen reader.
+   Reset the button box back to the glyph the tree already drew. */
+.tree-toggle {
+  padding: 0;
+  background: none;
+  border: 0;
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tree-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+/* A drawn chevron, not a text glyph: ▶/▼ render at different weights in every
+   mono face and read as emoji in some. It carries the open state by rotation so
+   the two states are one asset. */
+.tree-chevron {
+  display: block;
+  margin: 0 auto;
+  transition: transform 90ms ease-out;
+}
+
+.tree-chevron.open {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tree-chevron {
+    transition: none;
+  }
 }
 
 .tree-kind {
@@ -965,15 +1005,79 @@ pre,
   position: sticky;
   top: 0;
   z-index: 1;
-  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 8px 12px;
   margin-bottom: 4px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   font-family: var(--mono);
   font-size: 10px;
-  color: var(--text-faint);
+  /* Text a user has to read: --text-faint is 3.28:1 at this size, under AA.
+     --text-dim is 6.34:1 on the same panel. */
+  color: var(--text-dim);
+}
+
+/* Figures separated by a hairline rather than a run of middle dots: the dots
+   made five measurements read as one sentence, and a rule is what a table of
+   numbers already uses. */
+.turns-stat + .turns-stat {
+  margin-left: 12px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+
+.turns-stat b {
+  font-weight: 600;
+  color: var(--text);
 }
 
 .turns-note {
+  margin-left: auto;
+  padding-left: 12px;
   color: var(--warn);
+}
+
+/* The truncation notice is a statement, not a row: keep it out of hover and
+   selection so it cannot be mistaken for a span. */
+.turns-more {
+  cursor: default;
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.turns-more:hover {
+  background: transparent;
+}
+
+/*
+ * The header is one row: identity, headline numbers, view switch. Below the
+ * width where all three still fit, the numbers go first -- they are the most
+ * verbose and the least load-bearing for choosing a view -- then the harness
+ * pill. Without this the switch (four buttons since the turns view) keeps its
+ * natural width while the only shrinkable thing in the row is the trace title,
+ * so the buttons land on top of the title text.
+ *
+ * Last in the file on purpose: `.pill` and `.stat-row` are declared above, and a
+ * media query does not win on precedence, only on order.
+ */
+@media (max-width: 820px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 8px;
+  }
+
+  .topbar .pill,
+  .topbar .topbar-sep,
+  .topbar .stat-row {
+    display: none;
+  }
+}
+
+/* The wordmark is decoration; at phone width the four view labels are not. */
+@media (max-width: 520px) {
+  .topbar .brand span {
+    display: none;
+  }
 }

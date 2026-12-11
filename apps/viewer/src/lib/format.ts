@@ -80,11 +80,11 @@ export const KIND_COLOR: Record<SpanKind, string> = {
   retrieval: "#4bb8d4",
   embedding: "#56c2a8",
   thinking: "#b58a5b",
-  message: "#6b7d92",
+  message: "#7f96b8",
   loop: "#ffb454",
   node: "#ff8a5b",
   error: "#ff5c72",
-  custom: "#6b7d92",
+  custom: "#7f96b8",
 };
 
 export function spanDuration(span: Span): number | null {

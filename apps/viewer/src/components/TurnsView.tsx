@@ -25,6 +25,16 @@ const KIND_FOR_ROW: Record<TurnRow["kind"], SpanKind> = {
   tool: "tool",
 };
 
+/**
+ * Rows rendered per group before the rest are summarised.
+ *
+ * A single prompt that drove a 20k-span session is one group; mapping it into
+ * JSX is a multi-second main-thread stall on the first frame. The cap keeps the
+ * pane responsive and the footer says what is hidden, so the truncation is
+ * visible rather than a lie about how much ran.
+ */
+const MAX_ROWS_PER_TURN = 500;
+
 export function TurnsView({ trace }: { trace: Trace }) {
   const selectedId = useViewerSelector((s) => s.selectedId);
   const hoveredId = useViewerSelector((s) => s.hoveredId);
@@ -46,7 +56,7 @@ export function TurnsView({ trace }: { trace: Trace }) {
     return (
       <div className="empty">
         <div className="empty-title">No turns</div>
-        <div className="empty-hint">This trace has no user prompts to project.</div>
+        <div className="empty-hint">This trace has no spans to project.</div>
       </div>
     );
   }
@@ -62,10 +72,22 @@ export function TurnsView({ trace }: { trace: Trace }) {
   return (
     <div className="tree">
       <div className="turns-summary">
-        {totals.turns} turns · {totals.steps} steps · {totals.tools} tools
-        {totals.parallelTools > 0 ? ` (${totals.parallelTools} parallel)` : ""} ·{" "}
-        {formatDuration(totals.stepMs)} in steps
-        {chain > 8 ? <span className="turns-note"> · parentId chain {chain} deep</span> : null}
+        <span className="turns-stat">
+          <b>{totals.turns}</b> {totals.turns === 1 ? "turn" : "turns"}
+        </span>
+        <span className="turns-stat">
+          <b>{totals.steps}</b> {totals.steps === 1 ? "step" : "steps"}
+        </span>
+        <span className="turns-stat">
+          <b>{totals.tools}</b> {totals.tools === 1 ? "tool" : "tools"}
+          {totals.parallelTools > 0 ? ` (${totals.parallelTools} in parallel)` : ""}
+        </span>
+        <span className="turns-stat">
+          <b>{formatDuration(totals.stepMs)}</b> in steps
+        </span>
+        {chain > 8 ? (
+          <span className="turns-note">parentId chain {chain} deep</span>
+        ) : null}
       </div>
       {groups.map(({ turn, rows: children }) => (
         <section key={turn.id}>
@@ -78,16 +100,26 @@ export function TurnsView({ trace }: { trace: Trace }) {
             onMouseEnter={() => hoverSpan(turn.id)}
             onMouseLeave={() => hoverSpan(null)}
           >
-            <span
-              className="tree-caret"
+            <button
+              type="button"
+              className="tree-caret tree-toggle"
+              aria-expanded={!collapsed.has(turn.id)}
+              aria-label={`${collapsed.has(turn.id) ? "Expand" : "Collapse"} turn ${turn.turn}`}
               onClick={(event) => {
                 event.stopPropagation();
                 toggle(turn.id);
               }}
-              style={{ cursor: "pointer" }}
             >
-              {collapsed.has(turn.id) ? "▶" : "▼"}
-            </span>
+              <svg
+                viewBox="0 0 8 8"
+                width="8"
+                height="8"
+                aria-hidden="true"
+                className={`tree-chevron${collapsed.has(turn.id) ? "" : " open"}`}
+              >
+                <path d="M2.5 0.8 L5.8 4 L2.5 7.2" fill="none" stroke="currentColor" strokeWidth="1.3" />
+              </svg>
+            </button>
             <span className="tree-kind">turn {turn.turn}</span>
             <span className="tree-name" title={turn.label}>
               {turn.label}
@@ -98,7 +130,7 @@ export function TurnsView({ trace }: { trace: Trace }) {
           </div>
           {collapsed.has(turn.id)
             ? null
-            : children.map((row) => (
+            : children.slice(0, MAX_ROWS_PER_TURN).map((row) => (
                 <div
                   key={row.id}
                   className={`tree-row${row.id === selectedId ? " selected" : ""}${
@@ -127,6 +159,14 @@ export function TurnsView({ trace }: { trace: Trace }) {
                   <span className="tree-meta">{formatDuration(row.durationMs)}</span>
                 </div>
               ))}
+          {!collapsed.has(turn.id) && children.length > MAX_ROWS_PER_TURN ? (
+            <div className="tree-row turns-more">
+              <span className="tree-caret">·</span>
+              <span className="tree-meta">
+                showing {MAX_ROWS_PER_TURN} of {children.length} rows
+              </span>
+            </div>
+          ) : null}
         </section>
       ))}
     </div>

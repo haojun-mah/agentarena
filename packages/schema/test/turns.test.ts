@@ -177,3 +177,75 @@ describe("maxChainDepth", () => {
     expect(maxChainDepth({ spans: [span({ id: "a", start: 1 })] } as Trace)).toBe(0);
   });
 });
+
+/** An Arena run: agent root → input message (no role) → llm → retrieval. */
+const arenaTrace: Span[] = [
+  span({ id: "agent-1", start: 1000, end: 9000, kind: "agent", name: "research loop" }),
+  span({
+    id: "message-2",
+    parentId: "agent-1",
+    start: 1010,
+    end: 1010,
+    kind: "message",
+    name: "Question",
+  }),
+  span({ id: "llm-3", parentId: "agent-1", start: 1100, end: 2100, kind: "llm", name: "Plan queries" }),
+  span({
+    id: "retrieval-4",
+    parentId: "agent-1",
+    start: 2200,
+    end: 2600,
+    kind: "retrieval",
+    name: "search: rust tracing",
+  }),
+  span({ id: "llm-5", parentId: "agent-1", start: 2700, end: 3900, kind: "llm", name: "Write answer" }),
+];
+
+describe("arena traces (message spans carry no role)", () => {
+  it("opens a turn from the input message so the projection is not empty", () => {
+    const rows = buildTurnRows(arenaTrace);
+    expect(rows.filter((r) => r.kind === "turn").map((r) => r.turn)).toEqual([1]);
+    const groups = groupByTurn(rows);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.rows.filter((r) => r.kind === "step")).toHaveLength(2);
+    expect(turnTotals(rows).turns).toBe(1);
+    expect(turnTotals(rows).steps).toBe(2);
+  });
+});
+
+describe("groupByTurn without any turn header", () => {
+  it("hangs orphan rows under a synthetic turn 0 instead of dropping them", () => {
+    const rows = buildTurnRows([
+      span({ id: "llm-a", start: 10, end: 20, kind: "llm", name: "m" }),
+      span({ id: "tool-b", start: 20, end: 30, kind: "tool", name: "bash" }),
+    ]);
+    expect(rows.filter((r) => r.kind === "turn")).toHaveLength(0);
+    const groups = groupByTurn(rows);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.turn.turn).toBe(0);
+    expect(groups[0]!.rows.map((r) => r.id)).toEqual(["llm-a", "tool-b"]);
+    expect(groups[0]!.turn.children).toBe(2);
+  });
+});
+
+describe("maxChainDepth on long chains", () => {
+  it("matches the naive walk on a 2,000-deep chain and stays linear", () => {
+    const deep: Span[] = [];
+    for (let i = 0; i < 2000; i++) {
+      deep.push(span({ id: `s${i}`, parentId: i === 0 ? null : `s${i - 1}`, start: i, end: i + 1 }));
+    }
+    const started = performance.now();
+    expect(maxChainDepth({ spans: deep } as Trace)).toBe(1999);
+    expect(performance.now() - started).toBeLessThan(150);
+  });
+
+  it("does not loop forever on a cycle", () => {
+    const a = span({ id: "a", parentId: "b", start: 1, end: 2 });
+    const b = span({ id: "b", parentId: "a", start: 1, end: 2 });
+    expect(maxChainDepth({ spans: [a, b] } as Trace)).toBeLessThanOrEqual(2);
+  });
+
+  it("counts a span whose parent is missing one level deep", () => {
+    expect(maxChainDepth({ spans: [span({ id: "x", parentId: "ghost", start: 1, end: 2 })] } as Trace)).toBe(1);
+  });
+});

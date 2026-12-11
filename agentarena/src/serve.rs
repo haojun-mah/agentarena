@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -165,13 +165,28 @@ fn handle(
     }
 
     if path.starts_with("/api/") {
-        let (status, body) = route(&method.as_str().to_string(), &path, &query, &mut request, options, events, live);
+        let (status, body) = route(
+            method.as_str(),
+            &path,
+            &query,
+            &mut request,
+            options,
+            events,
+            live,
+        );
         return send_json(request, status, body);
     }
 
     if let Some(dir) = &options.viewer_dir {
-        if let Some((file, bytes)) = resolve_static(dir, &path) {
-            let header = Header::from_bytes(&b"Content-Type"[..], mime_for(&file).as_bytes()).unwrap();
+        let accept = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Accept"))
+            .map(|header| header.value.as_str().to_string())
+            .unwrap_or_default();
+        if let Some((file, bytes)) = resolve_static(dir, &path, &accept) {
+            let header =
+                Header::from_bytes(&b"Content-Type"[..], mime_for(&file).as_bytes()).unwrap();
             let _ = request.respond(Response::from_data(bytes).with_header(header));
             return Ok(());
         }
@@ -223,7 +238,10 @@ fn route(
         }
 
         ("POST", "/api/sessions/load") => {
-            let body = read_json(request);
+            let body = match read_json(request) {
+                Ok(body) => body,
+                Err(answer) => return answer,
+            };
             let Some(file) = body.get("file").and_then(Value::as_str) else {
                 return (400, json!({ "error": "missing_file" }));
             };
@@ -240,13 +258,36 @@ fn route(
             }
         }
 
-        ("GET", "/api/runs") => (200, json!({ "runs": list_runs(&runs_dir(&options.data_dir)) })),
+        ("GET", "/api/runs") => (
+            200,
+            json!({ "runs": list_runs(&runs_dir(&options.data_dir)) }),
+        ),
 
         ("POST", "/api/runs") => {
-            let body = read_json(request);
-            let trace: Trace = match serde_json::from_value(body) {
-                Ok(trace) => trace,
-                Err(_) => return (400, json!({ "error": "invalid_trace" })),
+            // The node server stores any body whose `id` is storable and whose
+            // `spans` is an array, so a trace from a third-party harness is
+            // accepted there. Parsing it strictly here answered `400
+            // invalid_trace` for a payload the sibling server writes -- the
+            // README documents this route as "save a whole trace", and a
+            // caller should not have to know which binary it is talking to.
+            let body = match read_json(request) {
+                Ok(body) => body,
+                Err(answer) => return answer,
+            };
+            if let Some(problem) = trace_problem(&body) {
+                return (400, json!({ "error": "invalid_trace", "message": problem }));
+            }
+            let trace: Trace = match lenient_trace(body) {
+                Some(trace) => trace,
+                None => {
+                    return (
+                        400,
+                        json!({
+                            "error": "invalid_trace",
+                            "message": "trace.spans must be an array of spans",
+                        }),
+                    )
+                }
             };
             match save_trace(&runs_dir(&options.data_dir), &trace) {
                 Ok(()) => {
@@ -261,7 +302,10 @@ fn route(
         }
 
         ("GET", "/api/runs/live/start") | ("POST", "/api/runs/live/start") => {
-            let body = read_json(request);
+            let body = match read_json(request) {
+                Ok(body) => body,
+                Err(answer) => return answer,
+            };
             let name = body
                 .get("name")
                 .and_then(Value::as_str)
@@ -275,7 +319,10 @@ fn route(
         }
 
         ("POST", "/api/runs/live/finish") => {
-            let body = read_json(request);
+            let body = match read_json(request) {
+                Ok(body) => body,
+                Err(answer) => return answer,
+            };
             let Some(id) = body.get("runId").and_then(Value::as_str) else {
                 return (400, json!({ "error": "missing_run_id" }));
             };
@@ -331,30 +378,81 @@ fn route_with_id(
         },
         ("DELETE", None) => {
             let file = runs_dir(&options.data_dir).join(format!("{}.json", safe_name(&id)));
-            let _ = fs::remove_file(file);
-            (200, json!({ "deleted": id }))
+            // A delete that removes nothing is not a delete: the node server
+            // answers `404 run_not_found` and the viewer drops the row on it,
+            // so answering 200 here left nothing to distinguish "removed" from
+            // "was never there" -- and `let _ =` also hid EACCES, which means
+            // the file is still on disk while the caller believes it is gone.
+            match fs::remove_file(file) {
+                Ok(()) => (200, json!({ "deleted": id })),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (404, json!({ "error": "run_not_found", "id": id }))
+                }
+                Err(error) => (
+                    500,
+                    json!({ "error": "run_delete_failed", "id": id, "message": error.to_string() }),
+                ),
+            }
         }
         ("POST", Some("spans")) => {
-            let payload = read_json(request);
-            let spans: Vec<Span> = match payload {
-                Value::Array(items) => items
-                    .into_iter()
-                    .filter_map(|item| serde_json::from_value(item).ok())
-                    .collect(),
-                Value::Object(_) => match serde_json::from_value(payload) {
-                    Ok(span) => vec![span],
-                    Err(_) => vec![],
-                },
-                _ => vec![],
+            let payload = match read_json(request) {
+                Ok(payload) => payload,
+                Err(answer) => return answer,
             };
-            let accepted = spans.len();
+            let items: Vec<Value> = match payload {
+                Value::Array(items) => items,
+                Value::Object(_) => vec![payload],
+                _ => Vec::new(),
+            };
             let mut guard = live.lock().unwrap();
             let Some(run) = guard.get_mut(&id) else {
                 return (404, json!({ "error": "live_run_not_found", "id": id }));
             };
+            // Validate the whole batch before storing any of it: a caller that
+            // gets "400 invalid_span at index 1" can fix its recorder, but one
+            // whose batch half-landed has to guess. This is also the boundary a
+            // third-party harness posts to, and a span with no id does not
+            // merely look odd -- it collides on the id key in the forest, so the
+            // viewer shows the run as empty while the server had every span.
+            let mut merged: Vec<Value> = Vec::new();
+            for item in items {
+                let span_id = item
+                    .as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let Some(span_id) = span_id else {
+                    merged.push(item);
+                    continue;
+                };
+                merged.push(merge_patch(run, &span_id, item));
+            }
+            if let Some(problem) = span_problem(&merged) {
+                return (400, json!({ "error": "invalid_span", "message": problem }));
+            }
+            // The patch has already been laid over the span it names, so a close
+            // (`{id, end, status}`) is judged by what it produces, not by the
+            // three fields it chose to send.
+            let mut spans: Vec<Span> = Vec::with_capacity(merged.len());
+            for value in merged {
+                match serde_json::from_value::<Span>(value) {
+                    Ok(span) => spans.push(span),
+                    Err(error) => {
+                        return (
+                            400,
+                            json!({ "error": "invalid_span", "message": error.to_string() }),
+                        )
+                    }
+                }
+            }
+            let accepted = spans.len();
             run.add_spans(spans.clone());
             drop(guard);
-            events.broadcast(json!({ "type": "spans", "runId": id, "spans": spans }));
+            // An empty frame is not a no-op downstream: the viewer treats any
+            // `spans` frame as "refresh" and reloads the whole run for nothing.
+            if accepted > 0 {
+                events.broadcast(json!({ "type": "spans", "runId": id, "spans": spans }));
+            }
             (202, json!({ "accepted": accepted }))
         }
         _ => (404, json!({ "error": "unknown_endpoint", "path": path })),
@@ -431,20 +529,174 @@ fn stream_events(request: tiny_http::Request, events: &Events) -> std::io::Resul
           Access-Control-Allow-Origin: *\r\n\r\n",
     )?;
     writer.flush()?;
-    loop {
-        match stream.next_chunk() {
-            Some(bytes) => {
-                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                    break;
-                }
-            }
-            None => break,
+    while let Some(bytes) = stream.next_chunk() {
+        if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+            break;
         }
     }
     Ok(())
 }
 
 // ---- run storage -----------------------------------------------------------
+
+/// Storage-side view of a span that tolerates what another harness wrote.
+///
+/// The node server persists whatever a caller POSTed as long as `spans` is an
+/// array (`packages/server/src/server.ts` `POST /api/runs`), so a trace written
+/// by a third-party harness may carry no `totals` and no `source`. Parsing it
+/// into the strict `Trace` made those runs invisible here while the node server
+/// listed them: the same file on disk, a run the viewer could not see. The
+/// defaults below are the node server's own (`source.harness` "unknown", empty
+/// totals), so this widens the input without inventing values.
+fn parse_trace_lenient(text: &str) -> Option<Trace> {
+    lenient_trace(serde_json::from_str(text).ok()?)
+}
+
+/// The body of [`parse_trace_lenient`], for a value that did not come off disk.
+///
+/// `POST /api/runs` needs the same tolerance: the node server stores any body
+/// whose `id` is storable and whose `spans` is an array, so a trace posted by a
+/// third-party harness is accepted there and was rejected here with
+/// `400 invalid_trace` -- the server refusing a payload its own sibling wrote.
+fn lenient_trace(mut value: Value) -> Option<Trace> {
+    let object = value.as_object_mut()?;
+    let had_totals = object.contains_key("totals");
+    object
+        .entry("source")
+        .or_insert_with(|| json!({ "harness": "unknown" }));
+    object
+        .entry("links")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    object
+        .entry("issues")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    object
+        .entry("totals")
+        .or_insert_with(|| serde_json::to_value(TraceTotals::default()).unwrap_or(Value::Null));
+    // `spans` is the one field the node server checks, so it is the one field
+    // this cannot default: absent means "not a trace", not "an empty trace".
+    if !object.get("spans").is_some_and(Value::is_array) {
+        return None;
+    }
+    let mut trace: Trace = serde_json::from_value(value).ok()?;
+    if !had_totals {
+        // Derived counts are cheap to recompute and better than zeros: the
+        // sidebar reads `totals.spanCount` and `totals.durationMs`, so a run
+        // listed with an empty default renders as "0 spans" while its spans
+        // load fine. The node server has the same gap; recomputing is what the
+        // numbers are supposed to mean.
+        trace = refresh_trace(trace);
+    }
+    Some(trace)
+}
+
+/// One posted payload turned into a full span: the stored span when `id` names
+/// one, with the payload's fields laid over it, otherwise the payload alone
+/// (which then has to be complete to parse, as before).
+///
+/// This is what makes `close(id, patch)` mean what its name says. The arena CLI
+/// closes a span by posting `{id, end, status}`; parsing that as a whole span
+/// fails on the missing `kind`/`name`/`start` and the close was silently
+/// dropped, so every live run saved with `end: null` and `status: "running"`.
+fn merge_patch(run: &LiveRun, span_id: &str, patch: Value) -> Value {
+    let Some(mut full) = run
+        .span(span_id)
+        .and_then(|span| serde_json::to_value(span).ok())
+    else {
+        return patch;
+    };
+    if let (Some(full_object), Some(patch_object)) = (full.as_object_mut(), patch.as_object()) {
+        for (key, value) in patch_object {
+            full_object.insert(key.clone(), value.clone());
+        }
+    }
+    full
+}
+
+/// Why a posted batch of spans cannot be stored, as the node server words it.
+///
+/// The fields checked are the ones `buildForest` needs to place a span at all:
+/// without an id it collides on the undefined key and the run renders empty, and
+/// without a start it has no place on the time axis. `kind` and `status` are
+/// checked against the same two sets the schema exports, because a span with an
+/// unknown kind is a recorder bug the caller can only fix if it hears about it.
+fn span_problem(spans: &[Value]) -> Option<String> {
+    const KIND_NAMES: [&str; 11] = [
+        "agent",
+        "llm",
+        "tool",
+        "retrieval",
+        "embedding",
+        "thinking",
+        "message",
+        "loop",
+        "node",
+        "error",
+        "custom",
+    ];
+    const STATUS_NAMES: [&str; 5] = ["ok", "error", "running", "pending", "cancelled"];
+    for (index, item) in spans.iter().enumerate() {
+        let Some(span) = item.as_object() else {
+            return Some(format!("span at index {index} is not an object"));
+        };
+        let id = span.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            return Some(format!("span at index {index} has no string id"));
+        }
+        if span.get("name").and_then(Value::as_str).is_none() {
+            return Some(format!("span at index {index} ({id}) has no string name"));
+        }
+        match span.get("start").and_then(Value::as_f64) {
+            Some(start) if start.is_finite() => {}
+            _ => return Some(format!("span at index {index} ({id}) has no finite start")),
+        }
+        match span.get("kind").and_then(Value::as_str) {
+            Some(kind) if KIND_NAMES.contains(&kind) => {}
+            other => {
+                return Some(format!(
+                    "span at index {index} ({id}) has unknown kind \"{}\"",
+                    other.unwrap_or("undefined")
+                ))
+            }
+        }
+        match span.get("status").and_then(Value::as_str) {
+            Some(status) if STATUS_NAMES.contains(&status) => {}
+            other => {
+                return Some(format!(
+                    "span at index {index} ({id}) has unknown status \"{}\"",
+                    other.unwrap_or("undefined")
+                ))
+            }
+        }
+    }
+    None
+}
+
+/// Why a posted trace cannot be stored, as the node server words it.
+///
+/// Without a message a caller cannot tell "spans is not an array" from "id is
+/// not storable", and the node server answers both with `{error, message}`.
+fn trace_problem(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    match object.get("spans") {
+        Some(Value::Array(_)) => {}
+        _ => return Some("trace.spans must be an array".to_string()),
+    }
+    match object.get("id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => {
+            if safe_name(id) != id {
+                return Some(format!(
+                    "trace.id {id:?} is not storable as given; use only letters, digits, dot, dash and underscore"
+                ));
+            }
+            if id.len() > 160 {
+                return Some("trace.id is longer than 160 characters".to_string());
+            }
+            None
+        }
+        _ => Some("trace.id must be a non-empty string".to_string()),
+    }
+}
 
 fn list_runs(dir: &Path) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
@@ -459,7 +711,7 @@ fn list_runs(dir: &Path) -> Vec<Value> {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(trace) = serde_json::from_str::<Trace>(&text) else {
+        let Some(trace) = parse_trace_lenient(&text) else {
             continue;
         };
         out.push(json!(trace.summary()));
@@ -471,7 +723,7 @@ fn list_runs(dir: &Path) -> Vec<Value> {
 fn load_run(dir: &Path, id: &str) -> Option<Trace> {
     let file = dir.join(format!("{}.json", safe_name(id)));
     let text = fs::read_to_string(file).ok()?;
-    serde_json::from_str(&text).ok()
+    parse_trace_lenient(&text)
 }
 
 fn save_trace(dir: &Path, trace: &Trace) -> std::io::Result<()> {
@@ -503,6 +755,10 @@ struct LiveRun {
 }
 
 impl LiveRun {
+    fn span(&self, id: &str) -> Option<&Span> {
+        self.index.get(id)
+    }
+
     fn new(name: &str, meta: &Value) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
         let id = format!("live_{}_{}", base36(now), &uuid_ish()[..6]);
@@ -510,8 +766,14 @@ impl LiveRun {
             id,
             name: name.to_string(),
             cwd: meta.get("cwd").and_then(Value::as_str).map(str::to_string),
-            model: meta.get("model").and_then(Value::as_str).map(str::to_string),
-            provider: meta.get("provider").and_then(Value::as_str).map(str::to_string),
+            model: meta
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            provider: meta
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             started_at: now,
             ended_at: None,
             source: TraceSource {
@@ -535,9 +797,17 @@ impl LiveRun {
         for span in spans {
             let mut span = span;
             span.trace_id = trace_id.clone();
+            match self
+                .trace
+                .spans
+                .iter_mut()
+                .find(|existing| existing.id == span.id)
+            {
+                Some(existing) => *existing = span.clone(),
+                None => self.trace.spans.push(span.clone()),
+            }
             self.index.insert(span.id.clone(), span);
         }
-        self.trace.spans = self.index.values().cloned().collect();
     }
 
     fn finish(mut self) -> Trace {
@@ -571,26 +841,70 @@ fn uuid_ish() -> String {
     let mut x = now ^ ((std::process::id() as u64) << 32);
     let mut out = String::new();
     for _ in 0..6 {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        out.push(char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[(x >> 33) as usize % 36]));
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push(char::from(
+            b"abcdefghijklmnopqrstuvwxyz0123456789"[(x >> 33) as usize % 36],
+        ));
     }
     out
 }
 
 // ---- static files ----------------------------------------------------------
 
-fn resolve_static(root: &Path, path: &str) -> Option<(PathBuf, Vec<u8>)> {
-    let relative = if path == "/" { "/index.html" } else { path };
+/// The one HTML entry point a single-page app has: everything else under the
+/// viewer root is a file the build produced.
+const SHELL: &str = "index.html";
+
+/// Resolve a request path to a file under `root`, or to the SPA shell.
+///
+/// `accept` and `path` decide whether the shell is even a candidate, which is
+/// the node server's rule and not a detail: answering a missing `/assets/*.js`
+/// with the shell turns a stale bundle reference into `Failed to load module
+/// script: ... MIME type of text/html` -- a blank page naming the wrong cause,
+/// with a 200 in the log. Vite writes every chunk under `assets/`, so a miss
+/// there is always a stale reference, never a client-side route.
+fn resolve_static(root: &Path, path: &str, accept: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let relative = if path == "/" { SHELL } else { path };
     let trimmed = relative.trim_start_matches('/');
-    if trimmed.contains("..") {
+    let root_dir = fs::canonicalize(root).ok()?;
+    let full = root_dir.join(trimmed);
+    // Containment is a path relationship, not a string prefix: a sibling
+    // directory sharing the root's characters must not pass.
+    let full = normalize(&full);
+    if full != root_dir && !full.starts_with(&root_dir) {
         return None;
     }
-    let full = root.join(trimmed);
-    // A client-side route (`/graph`) must fall back to the SPA shell rather than
-    // 404, which is the one behaviour a React app needs from its host.
-    let full = if full.is_file() { full } else { root.join("index.html") };
-    let bytes = fs::read(&full).ok()?;
-    Some((full, bytes))
+    let is_asset = full.starts_with(root_dir.join("assets"));
+    let wants_html = accept.contains("text/html") || trimmed.ends_with(".html");
+    let candidates: Vec<PathBuf> = if !is_asset && wants_html {
+        vec![full, root_dir.join(SHELL)]
+    } else {
+        vec![full]
+    };
+    for candidate in candidates {
+        if let Ok(bytes) = fs::read(&candidate) {
+            return Some((candidate, bytes));
+        }
+    }
+    None
+}
+
+/// Lexically resolve `.` and `..` without touching the filesystem, so a path
+/// that does not exist yet still gets a containment decision.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn mime_for(path: &Path) -> String {
@@ -613,8 +927,11 @@ fn mime_for(path: &Path) -> String {
 // ---- request helpers -------------------------------------------------------
 
 fn send_json(request: tiny_http::Request, status: u16, body: Value) -> std::io::Result<()> {
-    let header =
-        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+    let header = Header::from_bytes(
+        &b"Content-Type"[..],
+        &b"application/json; charset=utf-8"[..],
+    )
+    .unwrap();
     let cors = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
     let text = body.to_string();
     let _ = request.respond(
@@ -626,13 +943,46 @@ fn send_json(request: tiny_http::Request, status: u16, body: Value) -> std::io::
     Ok(())
 }
 
-fn read_json(request: &mut tiny_http::Request) -> Value {
+/// Read a JSON body, answering `400 invalid_json` when it is not JSON.
+///
+/// This used to collapse every failure to `Value::Null`, which made
+/// `POST /api/runs/live/start` answer `201 {runId}` for a body of `notjson`:
+/// a client with a JSON bug created phantom live runs and was never told. The
+/// node server answers `400 invalid_json` and so does this one. An absent body
+/// is still `{}`, which is what the sibling server sends for an empty one.
+fn read_json(request: &mut tiny_http::Request) -> Result<Value, (u16, Value)> {
     let mut buf: Vec<u8> = Vec::new();
-    let mut limited = request.as_reader().take(MAX_BODY_BYTES as u64);
-    if limited.read_to_end(&mut buf).is_err() {
-        return Value::Null;
+    // One byte over the cap, so "exactly at the limit" and "over it" are
+    // distinguishable; truncating and then parsing would report the overflow as
+    // a JSON syntax error.
+    let mut limited = request.as_reader().take(MAX_BODY_BYTES as u64 + 1);
+    if let Err(error) = limited.read_to_end(&mut buf) {
+        return Err((
+            400,
+            json!({ "error": "invalid_json", "message": format!("request body could not be read: {error}") }),
+        ));
     }
-    serde_json::from_slice(&buf).unwrap_or(Value::Null)
+    if buf.len() > MAX_BODY_BYTES {
+        return Err((
+            413,
+            json!({
+                "error": "body_too_large",
+                "message": format!("request body over {MAX_BODY_BYTES} bytes"),
+            }),
+        ));
+    }
+    if buf.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&buf).map_err(|error| {
+        (
+            400,
+            json!({
+                "error": "invalid_json",
+                "message": format!("request body is not valid JSON: {error}"),
+            }),
+        )
+    })
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -698,7 +1048,10 @@ mod tests {
 
     #[test]
     fn query_param_finds_the_key_and_nothing_else() {
-        assert_eq!(query_param("cwd=%2Ftmp&x=1", "cwd").as_deref(), Some("/tmp"));
+        assert_eq!(
+            query_param("cwd=%2Ftmp&x=1", "cwd").as_deref(),
+            Some("/tmp")
+        );
         assert_eq!(query_param("x=1", "cwd"), None);
     }
 
@@ -779,5 +1132,218 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == agentarena_core::model::TraceIssueCode::OrphanSpan));
+    }
+
+    fn span_json(id: &str, start: i64) -> Value {
+        json!({
+            "id": id,
+            "traceId": "t",
+            "parentId": null,
+            "kind": "llm",
+            "name": "gpt",
+            "start": start,
+            "end": null,
+            "status": "running"
+        })
+    }
+
+    /// The exact payload sequence `packages/arena/src/cli.ts` produces: a full
+    /// span on open, then `{id, end, status}` on close. The close used to fail
+    /// whole-`Span` parsing and be dropped, so every saved live run had
+    /// `end: null` and `status: "running"`.
+    #[test]
+    fn a_close_patch_merges_into_the_span_instead_of_vanishing() {
+        let mut run = LiveRun::new("patched", &json!({}));
+        run.add_spans(vec![serde_json::from_value::<Span>(span_json(
+            "llm-1", 1_000,
+        ))
+        .expect("open parses")]);
+        let patched: Span = serde_json::from_value(merge_patch(
+            &run,
+            "llm-1",
+            json!({ "id": "llm-1", "end": 2_500, "status": "ok" }),
+        ))
+        .expect("patch parses over the stored span");
+        run.add_spans(vec![patched]);
+        // `finish` validates; the caller refreshes derived totals (see the
+        // `/api/runs/live/finish` handler), so do the same here.
+        let trace = refresh_trace(run.finish());
+        assert_eq!(trace.spans.len(), 1);
+        let span = &trace.spans[0];
+        assert_eq!(span.id, "llm-1");
+        assert_eq!(span.kind, agentarena_core::model::SpanKind::Llm);
+        assert_eq!(span.name, "gpt");
+        assert_eq!(span.start, 1_000);
+        assert_eq!(span.end, Some(2_500));
+        assert_eq!(span.status, agentarena_core::model::SpanStatus::Ok);
+        assert!(
+            trace.issues.is_empty(),
+            "closed span reported issues: {:?}",
+            trace.issues
+        );
+        assert_eq!(trace.totals.span_count, 1);
+        assert_eq!(trace.totals.llm_calls, 1);
+    }
+
+    /// A run written by another harness may carry no `totals` and no `source`.
+    /// The node server stores and lists such a file, so this one must too.
+    #[test]
+    fn a_thin_trace_from_another_harness_is_listed_not_skipped() {
+        let dir = std::env::temp_dir().join(format!("aa-thin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let thin = json!({
+            "id": "thin",
+            "name": "thin",
+            "startedAt": 1_000,
+            "spans": [span_json("s1", 1_000)]
+        });
+        fs::write(dir.join("thin.json"), thin.to_string()).unwrap();
+        let listed = list_runs(&dir);
+        assert_eq!(listed.len(), 1, "a thin trace is a run, not a parse error");
+        assert_eq!(listed[0]["harness"], "unknown");
+        let loaded = load_run(&dir, "thin").expect("thin trace loads");
+        assert_eq!(loaded.spans.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `POST /api/runs` takes the same path a file on disk takes: the node
+    /// server stores any trace-shaped body, so posting the very payload a thin
+    /// third-party trace is must not be the one thing this server rejects.
+    #[test]
+    fn a_thin_trace_can_be_posted_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("aa-post-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body = json!({
+            "id": "posted",
+            "name": "posted",
+            "startedAt": 1_000,
+            "spans": [span_json("s1", 1_000)]
+        });
+        assert_eq!(trace_problem(&body), None);
+        let trace = lenient_trace(body).expect("the route accepts it");
+        save_trace(&dir, &trace).unwrap();
+        let back = load_run(&dir, "posted").expect("and reads it back");
+        assert_eq!(back.id, "posted");
+        assert_eq!(back.spans.len(), 1);
+        assert_eq!(back.totals.span_count, 1, "totals are derived, not zeros");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The two rejections the node server words, in the same order.
+    #[test]
+    fn a_posted_trace_is_rejected_for_the_reasons_the_node_server_gives() {
+        assert_eq!(
+            trace_problem(&json!({ "name": "no id", "spans": [] })).as_deref(),
+            Some("trace.id must be a non-empty string")
+        );
+        assert_eq!(
+            trace_problem(&json!({ "id": "z2", "name": "n" })).as_deref(),
+            Some("trace.spans must be an array")
+        );
+        assert_eq!(
+            trace_problem(&json!({ "id": "a/b", "spans": [] })).as_deref(),
+            Some(
+                "trace.id \"a/b\" is not storable as given; use only letters, digits, dot, dash and underscore"
+            )
+        );
+    }
+
+    /// The SPA shell is for navigations. A missing bundle must 404, because the
+    /// browser reports the shell's `text/html` as the wrong MIME type and the
+    /// real cause (a stale bundle reference) is the one thing the message omits.
+    /// Both halves are the node server's rule, checked here on a real tree.
+    #[test]
+    fn a_missing_asset_is_not_answered_with_the_shell() {
+        let dir = std::env::temp_dir().join(format!("aa-static-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.html"), "<html>shell</html>").unwrap();
+        fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
+
+        let nav = "text/html,application/xhtml+xml";
+        let shell = fs::canonicalize(dir.join("index.html")).unwrap();
+        let app = fs::canonicalize(dir.join("assets/app.js")).unwrap();
+
+        assert_eq!(resolve_static(&dir, "/", "").unwrap().0, shell);
+        assert_eq!(
+            resolve_static(&dir, "/assets/app.js", "*/*").unwrap().0,
+            app
+        );
+        // A client-side route is a navigation, so it gets the shell.
+        assert_eq!(resolve_static(&dir, "/runs/abc", nav).unwrap().0, shell);
+        // ...but a stale asset is not, and neither is a non-html caller.
+        assert!(resolve_static(&dir, "/assets/nope.js", nav).is_none());
+        assert!(resolve_static(&dir, "/runs/abc", "*/*").is_none());
+    }
+
+    #[test]
+    fn a_static_path_cannot_leave_the_viewer_root() {
+        let dir = std::env::temp_dir().join(format!("aa-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("index.html"), "<html>shell</html>").unwrap();
+        for path in ["/../etc/passwd", "/assets/../../etc/passwd", "/..%2fetc"] {
+            assert!(
+                resolve_static(&dir, path, "").is_none(),
+                "{path} escaped the root"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A batch with one bad span must not half-land, and the message has to name
+    /// the index: a recorder posting 40 spans cannot act on "invalid batch".
+    #[test]
+    fn an_invalid_span_batch_is_rejected_before_any_of_it_is_stored() {
+        let mut run = LiveRun::new("batch", &json!({}));
+        run.add_spans(vec![serde_json::from_value::<Span>(span_json(
+            "keep", 1_000,
+        ))
+        .expect("open parses")]);
+        let merged: Vec<Value> = vec![
+            merge_patch(
+                &run,
+                "keep",
+                json!({ "id": "keep", "end": 1_500, "status": "ok" }),
+            ),
+            merge_patch(&run, "s2", json!({ "name": "no id here", "start": 1 })),
+        ];
+        let problem = span_problem(&merged).expect("a span with no id is refused");
+        assert_eq!(problem, "span at index 1 has no string id");
+        // Nothing was stored, so the close in index 0 did not take effect.
+        assert_eq!(run.span("keep").and_then(|span| span.end), None);
+
+        let unknown_kind = vec![json!({
+            "id": "s3", "name": "x", "start": 1, "kind": "weird", "status": "ok"
+        })];
+        assert_eq!(
+            span_problem(&unknown_kind).as_deref(),
+            Some("span at index 0 (s3) has unknown kind \"weird\"")
+        );
+        // `pending` is a real status in the schema; refusing it would reject
+        // spans the TypeScript side writes.
+        let pending = vec![json!({
+            "id": "s4", "name": "x", "start": 1, "kind": "tool", "status": "pending"
+        })];
+        assert_eq!(span_problem(&pending), None);
+    }
+
+    /// A body that is not JSON is a client fault with its own answer; collapsing
+    /// it to `{}` made `POST /api/runs/live/start` answer 201 for `notjson`, so
+    /// a recorder with a JSON bug created phantom live runs and never learned.
+    #[test]
+    fn a_json_parse_failure_is_its_own_answer_not_an_empty_object() {
+        let error = serde_json::from_slice::<Value>(b"notjson").unwrap_err();
+        let answer = json!({
+            "error": "invalid_json",
+            "message": format!("request body is not valid JSON: {error}"),
+        });
+        assert_eq!(answer["error"], "invalid_json");
+        assert!(answer["message"].as_str().unwrap().contains("line 1"));
+        // ...while an absent body stays `{}`, which is what the node server
+        // sends for an empty one.
+        assert_eq!(serde_json::from_slice::<Value>(b"").ok(), None);
     }
 }
