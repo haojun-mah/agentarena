@@ -311,8 +311,15 @@ impl Default for TraceSource {
 }
 
 /// Rolled-up counters, computed by [`crate::tree::compute_totals`].
+///
+/// `default` on the container, not per field: a producer that sends a partial
+/// `totals` (a billed `cost` without per-span usage, say) is stating the numbers
+/// it knows. The sibling node server keeps those and derives only the holes
+/// (`packages/schema/src/tree.ts`), so this must at least *parse*; the holes are
+/// filled in by `serve::lenient_trace`, which is the only place that knows the
+/// spans to derive them from.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct TraceTotals {
     pub span_count: u64,
     pub llm_calls: u64,

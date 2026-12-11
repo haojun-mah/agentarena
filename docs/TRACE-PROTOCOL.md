@@ -89,20 +89,29 @@ start and a status draws correctly; everything else makes it more useful.
 ```
 
 **Required:** `id` and `spans`. `id` must be storable as a filename as given:
-letters, digits, `.`, `-`, `_`, at most 160 characters. `spans` must be an array.
+letters, digits, `.`, `-`, `_`, at most 160 characters. `spans` must be an array,
+and each span needs an `id` and a numeric `start` — those two are what puts a
+span on the timeline, and neither can be invented for you.
 
 **Optional, and genuinely optional.** `name` falls back to `id`; `startedAt`
 falls back to the earliest span start (epoch 0 if there are no spans); `endedAt`
-to the latest finished span; `source.harness` to `unknown`; `links` and `issues`
-to `[]`.
+to the latest finished span **when the key is absent**; `source.harness` to
+`unknown`; `links` and `issues` to `[]`.
+
+`"endedAt": null` means "still running" and is kept as null — a live recorder
+sends it on every emit, and the server must not close a run the producer has not.
+Omit the key entirely (or send a number) to have the end derived.
 
 **`totals` is optional — do not compute it.** If you leave it out, the server
 derives the whole thing on the way out: span count, LLM calls, tool calls,
 errors, input/output/total tokens, cost, wall-clock duration, and busy time.
-If you send a partial `totals`, the numbers you sent are kept and only the holes
-are derived. Sending totals is only worth it when your arithmetic is *better*
-than the spans' own (for example a billed cost that is not recoverable from
-per-span usage). The file on disk keeps exactly what you sent either way.
+
+If you send a *partial* `totals`, every number you sent is kept and only the
+missing keys are derived — so `{"totals":{"cost":0.42}}` is a valid payload, and
+`{"errors":0}` means "none", not "derive it". Sending totals is only worth it
+when your arithmetic is better than the spans' own (a billed cost that is not
+recoverable from per-span usage). The file on disk keeps exactly what you sent
+either way.
 
 **`traceId` is optional on every span.** It is filled in from the run's `id`.
 So are `parentId` (`null`), `status` (`ok`), `kind` (`custom`) and `name` (`""`).
@@ -118,13 +127,15 @@ the same run, not a duplicate.
 | status | body | meaning |
 | --- | --- | --- |
 | `201` | `{"id":"my-run"}` | stored; the run is now in `GET /api/runs` |
-| `400` | `{"error":"invalid_trace","message":"…"}` | the message names the field |
+| `400` | `{"error":"invalid_trace","message":"…"}` | the message names the field or the span |
 | `400` | `{"error":"invalid_json","message":"…"}` | the body is not JSON |
 | `413` | `{"error":"body_too_large","message":"…"}` | over 32 MB |
 
 A `400` is meant to be fixed by reading it: it says `trace.id must be a
 non-empty string`, `trace.id "a/b" is not storable as given; use only letters,
-digits, dot, dash and underscore`, or `trace.spans must be an array`.
+digits, dot, dash and underscore`, `trace.spans must be an array`, or
+`span "s1" must have a numeric start`. When a span is refused, the message names
+the span's `id` — a 400 with 400 spans in the body is otherwise unactionable.
 
 ## 3. The one-liner
 
@@ -198,7 +209,7 @@ looks idle while it works.
 | **tool result** | the same span gets `end`, `status`, and a `toolResult` content block | latency and failure are both readable |
 | **error** | `status:"error"` + `errorMessage` on the span that failed | the sidebar's error count and the detail panel fill in |
 | **compaction** | a `custom` span named `compaction`, with token counts in `attributes` | explains a gap or a drop in context, retroactively |
-| **session end** | `endedAt`, and every open span closed (`ok` or `cancelled`) | the run stops looking live; totals stop changing |
+| **session end** | `endedAt` set to a number, and every open span closed (`ok` or `cancelled`) | the run stops looking live; totals stop changing |
 | **heartbeat** | no change — re-emit the same payload every ~10–30 s | keeps a wedged run distinguishable from a finished one, and survives a server restart |
 
 Two rules of thumb that follow from the model:
@@ -211,3 +222,7 @@ Two rules of thumb that follow from the model:
 If the server is not running, an emit fails and *nothing else does*: the run
 stays whatever you last sent. Keep emitting; a later emit lands the whole trace,
 because the payload is cumulative.
+
+A run with `endedAt: null` is a run in progress. That is the *only* difference
+between a finished run and a live one from the store's point of view, so an
+emitter that never sets `endedAt` leaves a run that looks busy forever.

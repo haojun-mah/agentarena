@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use agentarena_core::discover::{list_session_files, load_session_trace, newest_session_file};
 use agentarena_core::model::{Harness, Span, Trace, TraceSource, TraceTotals};
-use agentarena_core::tree::{refresh_trace, validate_spans};
+use agentarena_core::tree::{compute_totals, refresh_trace, validate_spans};
 
 use serde_json::{json, Value};
 use tiny_http::{Header, Response, Server};
@@ -318,15 +318,9 @@ fn route(
                 return (400, json!({ "error": "invalid_trace", "message": problem }));
             }
             let trace: Trace = match lenient_trace(body) {
-                Some(trace) => trace,
-                None => {
-                    return (
-                        400,
-                        json!({
-                            "error": "invalid_trace",
-                            "message": "trace.spans must be an array of spans",
-                        }),
-                    )
+                Ok(trace) => trace,
+                Err(problem) => {
+                    return (400, json!({ "error": "invalid_trace", "message": problem }))
                 }
             };
             match save_trace(&runs_dir(&options.data_dir), &trace) {
@@ -565,6 +559,44 @@ fn stream_events(request: tiny_http::Request, events: &Events) -> std::io::Resul
     Ok(())
 }
 
+/// Which `totals` fields the producer actually sent.
+///
+/// After `serde` an absent number and a sent `0` are the same value, so the
+/// distinction has to be read off the raw object before it is parsed. Anything
+/// the producer did not send is derived from the spans.
+#[derive(Debug, Default, Clone, Copy)]
+struct SentTotals {
+    span_count: bool,
+    llm_calls: bool,
+    tool_calls: bool,
+    errors: bool,
+    input_tokens: bool,
+    output_tokens: bool,
+    total_tokens: bool,
+    cost: bool,
+    duration_ms: bool,
+    busy_ms: bool,
+}
+
+fn sent_totals_keys(object: &serde_json::Map<String, Value>) -> SentTotals {
+    let sent = object.get("totals").and_then(Value::as_object);
+    // A key counts as sent only when it carries a number: a `null` or a string
+    // is a hole, not a measurement, and the node server derives those too.
+    let has = |key: &str| sent.is_some_and(|totals| totals.get(key).is_some_and(Value::is_number));
+    SentTotals {
+        span_count: has("spanCount"),
+        llm_calls: has("llmCalls"),
+        tool_calls: has("toolCalls"),
+        errors: has("errors"),
+        input_tokens: has("inputTokens"),
+        output_tokens: has("outputTokens"),
+        total_tokens: has("totalTokens"),
+        cost: has("cost"),
+        duration_ms: has("durationMs"),
+        busy_ms: has("busyMs"),
+    }
+}
+
 // ---- run storage -----------------------------------------------------------
 
 /// Storage-side view of a span that tolerates what another harness wrote.
@@ -577,7 +609,7 @@ fn stream_events(request: tiny_http::Request, events: &Events) -> std::io::Resul
 /// defaults below are the node server's own (`source.harness` "unknown", empty
 /// totals), so this widens the input without inventing values.
 fn parse_trace_lenient(text: &str) -> Option<Trace> {
-    lenient_trace(serde_json::from_str(text).ok()?)
+    lenient_trace(serde_json::from_str(text).ok()?).ok()
 }
 
 /// The body of [`parse_trace_lenient`], for a value that did not come off disk.
@@ -586,9 +618,15 @@ fn parse_trace_lenient(text: &str) -> Option<Trace> {
 /// whose `id` is storable and whose `spans` is an array, so a trace posted by a
 /// third-party harness is accepted there and was rejected here with
 /// `400 invalid_trace` -- the server refusing a payload its own sibling wrote.
-fn lenient_trace(mut value: Value) -> Option<Trace> {
-    let object = value.as_object_mut()?;
-    let had_totals = object.contains_key("totals");
+fn lenient_trace(mut value: Value) -> Result<Trace, String> {
+    let Some(object) = value.as_object_mut() else {
+        return Err("the body is not a JSON object".to_string());
+    };
+    let had_ended_at = object.get("endedAt").is_some();
+    // Read which `totals` keys arrived before the defaults below are filled in:
+    // after that every key exists, and "sent" becomes indistinguishable from
+    // "derived".
+    let sent_keys = sent_totals_keys(object);
     object
         .entry("source")
         .or_insert_with(|| json!({ "harness": "unknown" }));
@@ -604,7 +642,7 @@ fn lenient_trace(mut value: Value) -> Option<Trace> {
     // `spans` is the one field the node server checks, so it is the one field
     // this cannot default: absent means "not a trace", not "an empty trace".
     if !object.get("spans").is_some_and(Value::is_array) {
-        return None;
+        return Err("trace.spans must be an array".to_string());
     }
     // The node server type-checks its body at compile time only, so at runtime it
     // stores a span that omits `traceId` or `status` -- and the repo's own
@@ -667,16 +705,51 @@ fn lenient_trace(mut value: Value) -> Option<Trace> {
             .unwrap_or(0);
         object.insert("startedAt".to_string(), json!(earliest));
     }
-    let mut trace: Trace = serde_json::from_value(value).ok()?;
-    if !had_totals {
-        // Derived counts are cheap to recompute and better than zeros: the
-        // sidebar reads `totals.spanCount` and `totals.durationMs`, so a run
-        // listed with an empty default renders as "0 spans" while its spans
-        // load fine. The node server has the same gap; recomputing is what the
-        // numbers are supposed to mean.
+    // A span with no `start` cannot be placed on a timeline, and filling one in
+    // would invent a time the producer never measured. Name the span instead of
+    // letting serde's opaque "spans must be an array of spans" stand in for it:
+    // the message is the only debugging channel a pushing harness has.
+    if let Some(spans) = object.get("spans").and_then(Value::as_array) {
+        for span in spans {
+            let started = span
+                .get("start")
+                .is_some_and(|start| start.as_i64().is_some() || start.as_f64().is_some());
+            if !started {
+                let span_id = span.get("id").and_then(Value::as_str).unwrap_or("?");
+                return Err(format!("span {span_id:?} must have a numeric start"));
+            }
+        }
+    }
+    let mut trace: Trace = serde_json::from_value(value)
+        .map_err(|error| format!("the trace is not usable: {error}"))?;
+    // `totals` is optional, and when it is there it is *partially* there: a
+    // producer that knows a billed `cost` but not per-span usage sends that one
+    // number. The node server keeps every number it was given and derives only
+    // the holes; do the same, reading which keys actually arrived off the raw
+    // object (after serde, an absent number and a sent `0` look identical).
+    let sent = trace.totals;
+    // `endedAt: null` on a trace whose spans have all finished means "still
+    // open", which is what a live recorder sends; deriving an end for it would
+    // close the run behind the producer's back. So only an *absent* `endedAt`
+    // is derived -- and this has to run before the totals merge, because
+    // `refresh_trace` recomputes totals wholesale.
+    if !had_ended_at {
         trace = refresh_trace(trace);
     }
-    Some(trace)
+    let derived = compute_totals(&trace.spans, Some(trace.started_at), trace.ended_at);
+    trace.totals = TraceTotals {
+        span_count: sent_keys.span_count.then_some(sent.span_count).unwrap_or(derived.span_count),
+        llm_calls: sent_keys.llm_calls.then_some(sent.llm_calls).unwrap_or(derived.llm_calls),
+        tool_calls: sent_keys.tool_calls.then_some(sent.tool_calls).unwrap_or(derived.tool_calls),
+        errors: sent_keys.errors.then_some(sent.errors).unwrap_or(derived.errors),
+        input_tokens: sent_keys.input_tokens.then_some(sent.input_tokens).unwrap_or(derived.input_tokens),
+        output_tokens: sent_keys.output_tokens.then_some(sent.output_tokens).unwrap_or(derived.output_tokens),
+        total_tokens: sent_keys.total_tokens.then_some(sent.total_tokens).unwrap_or(derived.total_tokens),
+        cost: sent_keys.cost.then_some(sent.cost).unwrap_or(derived.cost),
+        duration_ms: sent_keys.duration_ms.then_some(sent.duration_ms).unwrap_or(derived.duration_ms),
+        busy_ms: sent_keys.busy_ms.then_some(sent.busy_ms).unwrap_or(derived.busy_ms),
+    };
+    Ok(trace)
 }
 
 /// One posted payload turned into a full span: the stored span when `id` names
@@ -1401,6 +1474,91 @@ mod tests {
         assert_eq!(empty.name, "empty");
     }
 
+    /// The example in `docs/TRACE-PROTOCOL.md` is the contract: if the doc's own
+    /// curl payload stopped being storable, every harness that copied it would
+    /// break while the doc still said it worked. So read the payload out of the
+    /// doc and post it.
+    #[test]
+    fn the_payload_in_the_protocol_doc_is_accepted() {
+        let doc = include_str!("../../docs/TRACE-PROTOCOL.md");
+        // The one multiline `-d '…'` body in the doc; the other examples are
+        // one-liners that `emit` parses rather than HTTP bodies.
+        let start = doc.find("-d '{").expect("the doc has a curl example") + "-d '".len();
+        let body = &doc[start..];
+        let end = body.find("\n    }'").expect("the curl body ends") + "\n    }".len();
+        let payload: Value = serde_json::from_str(&body[..end])
+            .expect("the doc's example is valid JSON (no comments, no trailing commas)");
+
+        assert_eq!(trace_problem(&payload), None, "the doc's id and spans must pass the route");
+        let trace = lenient_trace(payload).expect("the doc's payload is storable");
+        // What the doc promises the server fills in for that payload.
+        assert_eq!(trace.spans.len(), 2);
+        assert_eq!(trace.totals.llm_calls, 1, "one llm span was derived");
+        assert_eq!(trace.totals.tool_calls, 1);
+        assert_eq!(trace.totals.input_tokens, 1200);
+        assert_eq!(trace.totals.output_tokens, 180);
+        assert_eq!(trace.started_at, 1_717_243_200_000, "startedAt was sent");
+        assert_eq!(trace.ended_at, Some(1_717_243_202_600), "endedAt came from the spans");
+        assert!(trace.spans.iter().all(|span| span.trace_id == "my-harness-001"));
+    }
+
+    /// A producer that knows a billed `cost` but not per-span usage sends a
+    /// partial `totals`; the node server keeps the numbers it was given and
+    /// derives the rest. Strict parsing answered 400 for the same payload, which
+    /// made a *richer* trace harder to push than a bare one.
+    #[test]
+    fn a_partial_totals_keeps_what_was_sent_and_derives_the_holes() {
+        let now = 1_700_000_000_000_i64;
+        let body = json!({
+            "id": "partial",
+            "spans": [
+                { "id": "s1", "kind": "tool", "name": "bash", "start": now, "end": now + 500 },
+            ],
+            "totals": { "cost": 0.42, "inputTokens": 7 },
+        });
+        assert_eq!(trace_problem(&body), None);
+        let trace = lenient_trace(body).expect("a partial totals is still a trace");
+        assert_eq!(trace.totals.cost, 0.42, "the billed cost is kept as sent");
+        assert_eq!(trace.totals.input_tokens, 7, "and so is the token count");
+        assert_eq!(trace.totals.span_count, 1, "the holes come from the spans");
+        assert_eq!(trace.totals.tool_calls, 1);
+        assert_eq!(trace.totals.duration_ms, 500);
+        assert_eq!(trace.totals.busy_ms, 500);
+
+        // A sent zero is a stated number, not a hole: a producer that measured
+        // "no errors" must not have errors invented for it.
+        let sent_zero = json!({
+            "id": "zero",
+            "spans": [{ "id": "s1", "kind": "tool", "name": "bash", "start": now, "end": now + 5,
+                        "status": "error" }],
+            "totals": { "errors": 0 },
+        });
+        let trace = lenient_trace(sent_zero).expect("still a trace");
+        assert_eq!(trace.totals.errors, 0, "an explicit zero is kept");
+        assert_eq!(trace.totals.span_count, 1, "an unstated field is derived");
+    }
+
+    /// `endedAt: null` is how a live recorder says "still open". Deriving an end
+    /// for it would close the run behind the producer's back, and the viewer
+    /// would stop drawing the bar that is still moving.
+    #[test]
+    fn an_explicit_null_end_at_is_not_derived() {
+        let now = 1_700_000_000_000_i64;
+        let open = json!({
+            "id": "open", "endedAt": null,
+            "spans": [{ "id": "s1", "kind": "tool", "name": "bash", "start": now, "end": now + 5 }],
+        });
+        assert_eq!(lenient_trace(open).expect("accepted").ended_at, None);
+
+        // Absent is different from null: with no `endedAt` at all, the latest
+        // finished span is the run's end (what `readableTrace` does).
+        let absent = json!({
+            "id": "absent",
+            "spans": [{ "id": "s1", "kind": "tool", "name": "bash", "start": now, "end": now + 5 }],
+        });
+        assert_eq!(lenient_trace(absent).expect("accepted").ended_at, Some(now + 5));
+    }
+
     /// The two rejections the node server words, in the same order.
     #[test]
     fn a_posted_trace_is_rejected_for_the_reasons_the_node_server_gives() {
@@ -1539,7 +1697,15 @@ mod tests {
 
         // What is genuinely unusable still fails: no `spans` at all, or a span
         // with no id to address it by.
-        assert!(lenient_trace(json!({ "id": "z4" })).is_none());
-        assert!(lenient_trace(json!({ "id": "z4", "spans": [{ "kind": "llm" }] })).is_none());
+        assert_eq!(
+            lenient_trace(json!({ "id": "z4" })).unwrap_err(),
+            "trace.spans must be an array",
+            "no spans at all is not a trace"
+        );
+        // A span with no start is named, not answered with a shrug.
+        assert_eq!(
+            lenient_trace(json!({ "id": "z4", "spans": [{ "id": "s1", "kind": "llm" }] })).unwrap_err(),
+            "span \"s1\" must have a numeric start"
+        );
     }
 }

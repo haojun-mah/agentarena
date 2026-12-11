@@ -27,3 +27,11 @@ jobs:
       - run: pnpm test
 
       - run: pnpm build
+
+      # The Rust half is where the trace server and its push route live, so a
+      # workflow that only ran pnpm would report green while that half rotted.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo test --manifest-path agentarena-core/Cargo.toml
+
+      - run: cargo test --manifest-path agentarena/Cargo.toml

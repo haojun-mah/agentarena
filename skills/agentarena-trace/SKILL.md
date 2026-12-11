@@ -7,28 +7,29 @@ description: Make this agent's activity visible in agentarena by pushing spans t
 
 agentarena normally watches pi session diaries. This skill is the other path: a
 harness with no diary **pushes** one trace-shaped JSON document to a running
-trace server, and the run appears in the viewer like any other.
-
-One route, one body, one command:
+trace server and appears in the viewer like any other. One route, one body, one
+command:
 
 ```console
 $ agentarena emit '{"id":"my-run","spans":[]}'
 my-run
 ```
 
-Full specification: `docs/TRACE-PROTOCOL.md` in the agentarena repo. This page is
-the part you need while writing the emitter.
+Full specification: `docs/TRACE-PROTOCOL.md`. This page is what you need while
+writing the emitter.
 
 ## What to send
 
 A **run** is one session: an id, a name, and a flat list of **spans** linked by
-`parentId`. The payload is cumulative — you send the whole trace every time, and
-re-posting the same `id` replaces the run. That is the live-capture model: keep
-the trace in memory, append, emit.
+`parentId`. The payload is cumulative — send the whole trace every time; the same
+`id` replaces the run. That is the live-capture model: keep the trace, append,
+emit.
 
-Required: `id` (letters, digits, `.`, `-`, `_`, ≤160 chars) and `spans`.
-Optional: everything else. Omit `totals` (the server derives it), omit `traceId`
-on spans (filled from the run id), omit `endedAt` while running.
+Required: `id` (letters, digits, `.`, `-`, `_`, ≤160 chars) and `spans`, where
+each span needs an `id` and a numeric `start`. Optional: everything else. Omit
+`totals` (the server derives it), omit `traceId` on spans (filled from the run
+id). `"endedAt": null` means "still running" and is kept as null — set it to a
+number at session end.
 
 ```json
 {
@@ -66,7 +67,7 @@ r1                                                 # prints the run id
 means the server refused it, and stderr carries the server's own message
 (`trace.id must be a non-empty string`). `--dry-run` prints the request instead.
 
-No binary? The identical call with `curl`:
+No binary? The same call with `curl`:
 
 ```console
 $ curl -sS -X POST http://127.0.0.1:4477/api/runs \
@@ -88,13 +89,14 @@ payload is cumulative, so the next successful emit lands everything.
 | tool result | that span's `end`, `status`, plus a `toolResult` content block |
 | error | `status:"error"` and `errorMessage` on the span that failed |
 | compaction | a `custom` span named `compaction`, token counts in `attributes` |
-| session end | `endedAt`, and every open span closed (`ok` or `cancelled`) |
+| session end | `endedAt` set to a number, and every open span closed |
 | heartbeat | re-emit unchanged every ~10–30 s while work is in flight |
 
 ## Worked example: a shell recorder
 
 No SDK, no binary — a bash loop that keeps one JSON file and re-emits it. This
-is the actual proof run in `scripts/prove-push.sh`.
+is the shape the proof run in `scripts/prove-push.mjs` drives, through the real
+`agentarena emit`.
 
 ```bash
 #!/usr/bin/env bash
@@ -130,13 +132,13 @@ jq --argjson e "$(now)" '(.spans[] | select(.id=="turn-1")) += {end:$e, status:"
    "$TRACE" > "$TRACE.new" && mv "$TRACE.new" "$TRACE"; "${EMIT[@]}"
 
 # 4. session end — close everything, so the run stops looking live
-jq --argjson e "$(now)" '.endedAt=$e | .spans |= map(.end //= $e | .status |= if .=="running" then "ok" else . end)' \
+jq --argjson e "$(now)" '.endedAt=$e | .spans |= map(if .end == null then .end=$e | .status="ok" else . end)' \
    "$TRACE" > "$TRACE.new" && mv "$TRACE.new" "$TRACE"; "${EMIT[@]}"
 ```
 
 The result is a run named "fake non-pi session" in `GET /api/runs` and in the
-sidebar, with two turns, one tool call, one error, and measured durations — with
-no pi session anywhere.
+sidebar, with a turn, a tool call, and measured durations — with no pi session
+anywhere.
 
 ## Checklist
 
@@ -145,6 +147,7 @@ no pi session anywhere.
 - [ ] leave a span open (`end:null`, `status:"running"`) only while it is running
 - [ ] close every span and set `endedAt` at session end
 - [ ] epoch millis, never ISO strings or seconds
+- [ ] every span has an `id` and a numeric `start` (the two required span fields)
 - [ ] no `totals` — the server derives it
 - [ ] emit failures are logged, never fatal
 - [ ] heartbeat only while work is in flight
