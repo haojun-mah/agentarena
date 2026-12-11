@@ -138,7 +138,7 @@ node packages/claude-trace/dist/cli.js show  --root ~/.claude/projects   # newes
 node packages/claude-trace/dist/cli.js watch --root ~/.claude/projects   # push to :4477
 ```
 
-The mapping — what survives, what cannot, and the two readings that were wrong on
+The mapping — what survives, what cannot, and the four readings that were wrong on
 the first pass — is in [`docs/ADAPTER-CLAUDE-CODE.md`](docs/ADAPTER-CLAUDE-CODE.md).
 The short version: request latency is recoverable — an assistant record's
 `parentUuid` reaches the record that triggered the request, which recovers a
