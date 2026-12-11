@@ -24,8 +24,9 @@
 //!
 //! Two choices worth stating. It is `tiny_http`, not `axum`: one dependency and no
 //! async runtime, so the whole binary still builds with `cargo build` on a laptop
-//! and the crate graph stays small. And the SSE stream is a blocking `Read`
-//! fed by a channel, which is how tiny_http expects streaming bodies to work.
+//! and the crate graph stays small. And the SSE stream is written straight to the
+//! socket (`stream_events`), not through `Response::raw_print`, whose 1 KB
+//! `BufWriter` would sit on a quiet run's frames for minutes.
 //!
 //! Nothing here reads `~/.orca/orchestration.db`. The CLI is the contract
 //! (`agentarena_core::orca`), and the server exposes only what the viewer asks for.
@@ -34,7 +35,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -69,7 +70,11 @@ impl Default for ServeOptions {
             data_dir: std::env::current_dir()
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(".agentarena"),
-            sessions_root: agentarena_core::discover::default_sessions_root(),
+            // One default root for the whole binary: `session::default_root`
+            // honours PI_SESSIONS_ROOT, and `--serve` used a second helper that
+            // ignored it, so the TUI and the server looked at different trees
+            // under the same environment.
+            sessions_root: agentarena_core::session::default_root(),
             viewer_dir: None,
         }
     }
@@ -82,24 +87,40 @@ fn runs_dir(data_dir: &Path) -> PathBuf {
 /// One broadcast event. Serialized straight into an SSE `data:` frame.
 type Event = Value;
 
-/// Every connected `/api/events` client gets a channel; a slow reader drops
-/// frames rather than blocking the writer. Losing an event is recoverable (the
-/// viewer re-lists runs); blocking the server on a stuck tab is not.
-#[derive(Clone, Default)]
+/// Frames a single `/api/events` client may fall behind before it is dropped.
+/// An unbounded queue let a stalled tab grow the process without limit, which is
+/// the failure this number exists to bound; 256 frames is minutes of run traffic.
+const EVENT_BACKLOG: usize = 256;
+
+/// Every connected `/api/events` client gets a bounded channel; a reader that
+/// falls more than `EVENT_BACKLOG` frames behind is disconnected rather than
+/// buffered forever. Losing the stream is recoverable (the viewer re-lists runs
+/// on reconnect); blocking the server on a stuck tab is not.
+#[derive(Clone)]
 struct Events {
-    clients: Arc<Mutex<Vec<Sender<Event>>>>,
+    clients: Arc<Mutex<Vec<SyncSender<Event>>>>,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Self {
+            clients: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 impl Events {
     fn subscribe(&self) -> Receiver<Event> {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(EVENT_BACKLOG);
         self.clients.lock().unwrap().push(tx);
         rx
     }
 
     fn broadcast(&self, event: Event) {
         let mut clients = self.clients.lock().unwrap();
-        clients.retain(|tx| tx.send(event.clone()).is_ok());
+        // `try_send` never blocks: a full queue means this client stopped reading,
+        // and dropping it lets it reconnect and re-list instead of pinning memory.
+        clients.retain(|tx| matches!(tx.try_send(event.clone()), Ok(())));
     }
 
     fn count(&self) -> usize {
@@ -301,7 +322,7 @@ fn route(
             }
         }
 
-        ("GET", "/api/runs/live/start") | ("POST", "/api/runs/live/start") => {
+        ("POST", "/api/runs/live/start") => {
             let body = match read_json(request) {
                 Ok(body) => body,
                 Err(answer) => return answer,
@@ -461,7 +482,7 @@ fn route_with_id(
 
 // ---- SSE -------------------------------------------------------------------
 
-/// A blocking `Read` that turns channel messages into SSE frames.
+/// Turns channel messages into SSE frames, blocked on the client's queue between them.
 struct EventStream {
     rx: Receiver<Event>,
     buffer: Vec<u8>,
@@ -491,18 +512,6 @@ impl EventStream {
             return None;
         }
         Some(std::mem::take(&mut self.buffer))
-    }
-}
-
-impl Read for EventStream {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.buffer.is_empty() && !self.fill() {
-            return Ok(0);
-        }
-        let n = self.buffer.len().min(out.len());
-        out[..n].copy_from_slice(&self.buffer[..n]);
-        self.buffer.drain(..n);
-        Ok(n)
     }
 }
 

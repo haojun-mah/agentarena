@@ -29,12 +29,6 @@ pub struct SessionFileInfo {
     pub size_bytes: u64,
 }
 
-/// `~/.pi/agent/sessions`.
-pub fn default_sessions_root() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    PathBuf::from(home).join(".pi").join("agent").join("sessions")
-}
-
 /// Decode `--home-user-code-demo--` back into `/home/user/code/demo`.
 ///
 /// Lossy by construction (a path with a literal `-` decodes wrong), which is why
