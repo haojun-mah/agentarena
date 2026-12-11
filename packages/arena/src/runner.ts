@@ -205,10 +205,15 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
           const pages: string[] = [];
           for (const result of results.slice(0, Number(node.config?.limit ?? 3))) {
             checkAborted();
+            // Search drivers hand back whatever the index contained, and a URL
+            // that does not parse must cost this one page, not the node: the
+            // parse used to happen outside the try, so `new URL` threw past the
+            // per-page catch and killed the fetch node (and every page after it)
+            // before any of them was attempted.
             const fetchSpan = recorder.start({
               parentId: id,
               kind: "retrieval",
-              name: `fetch: ${new URL(result.url).host}`,
+              name: `fetch: ${urlHost(result.url)}`,
               attributes: { url: result.url, arenaNodeId: node.id },
             });
             try {
@@ -338,8 +343,16 @@ function kindOf(node: SpecNode): SpanInit["kind"] {
   }
 }
 
-/** Queries, one per line, tolerating numbering and bullets from the model. */
-export function parseQueries(text: string): string[] {
+/** Host for a span name; a URL that will not parse still needs a label. */
+function urlHost(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+/** Queries, one per line, tolerating numbering and bullets from the model. */export function parseQueries(text: string): string[] {
   return text
     .split("\n")
     .map((line) => line.replace(/^\s*(?:[-*]|\d+[.)])\s*/, "").trim())

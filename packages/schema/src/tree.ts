@@ -6,7 +6,7 @@ import type {
   TraceIssue,
   TraceTotals,
 } from "./types.js";
-import { EMPTY_TOTALS, isTerminalStatus } from "./types.js";
+import { EMPTY_TOTALS, isTerminalStatus, SPAN_KINDS, SPAN_STATUSES } from "./types.js";
 
 /**
  * Tree algebra over the flat span list.
@@ -142,6 +142,10 @@ export function buildGraph(spans: readonly Span[], links: readonly { from: strin
   return { nodes, edges };
 }
 
+/** Fast membership check for a closed union of string literals. */
+const KIND_SET: ReadonlySet<string> = new Set(SPAN_KINDS);
+const STATUS_SET: ReadonlySet<string> = new Set(SPAN_STATUSES);
+
 /**
  * Validate a raw span list and repair what can be repaired without losing
  * information. Returns the same spans (never mutated) plus issues; consumers
@@ -189,6 +193,26 @@ export function validateSpans(spans: readonly Span[]): { spans: Span[]; issues: 
         code: "missing-timestamp",
         severity: "warning",
         message: `Span "${span.id}" has no usable start time`,
+        spanId: span.id,
+      });
+    }
+    // A kind or status outside the declared unions renders with no colour and no
+    // label, because the viewer's lookup tables are keyed by SpanKind/
+    // SpanStatus. Report it as a warning and keep the span: the text is still
+    // worth reading, and dropping it would hide the reason.
+    if (!KIND_SET.has(span.kind)) {
+      issues.push({
+        code: "unknown-kind",
+        severity: "warning",
+        message: `Span "${span.id}" has unknown kind "${String(span.kind)}"`,
+        spanId: span.id,
+      });
+    }
+    if (!STATUS_SET.has(span.status)) {
+      issues.push({
+        code: "unknown-status",
+        severity: "warning",
+        message: `Span "${span.id}" has unknown status "${String(span.status)}"`,
         spanId: span.id,
       });
     }
@@ -340,22 +364,44 @@ export function ancestorsOf(span: Span, byId: ReadonlyMap<string, Span>): Span[]
   return out;
 }
 
-/** Descendants of a span including itself, in flatten order. */
+/**
+ * Descendants of a span including itself, in flatten order (depth first, children
+ * by start time).
+ *
+ * Both indexes are built once and then used for every hop: resolving a node
+ * through `spans.find` inside the walk made this O(n * subtree), which on a
+ * 20k-span trace is hundreds of millions of comparisons on the viewer's
+ * render path. The walk is iterative because a session that chains every entry
+ * under the previous one is deep enough to overflow the call stack in
+ * recursion, and children are ordered like `buildForest` so a subtree reads the
+ * same as the tree above it. A visited set keeps a corrupt (cyclic) parent
+ * chain from looping forever.
+ */
 export function subtreeOf(spanId: string, spans: readonly Span[]): Span[] {
+  const byId = new Map<string, Span>();
   const byParent = new Map<string | null, Span[]>();
   for (const span of spans) {
+    byId.set(span.id, span);
     const list = byParent.get(span.parentId);
     if (list) list.push(span);
     else byParent.set(span.parentId, [span]);
   }
+  for (const list of byParent.values()) list.sort((a, b) => a.start - b.start);
+
   const out: Span[] = [];
-  const walk = (id: string) => {
-    const self = spans.find((s) => s.id === id);
-    if (!self) return;
+  const seen = new Set<string>();
+  const stack: string[] = [spanId];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    const self = byId.get(id);
+    if (!self) continue;
+    seen.add(id);
     out.push(self);
-    for (const child of byParent.get(id) ?? []) walk(child.id);
-  };
-  walk(spanId);
+    const children = byParent.get(id) ?? [];
+    // Reverse push so the stack pops children in start order.
+    for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]!.id);
+  }
   return out;
 }
 

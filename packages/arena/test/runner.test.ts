@@ -167,8 +167,7 @@ describe("runSpec", () => {
     }
   });
 
-  it("records a failed query without destroying the run", async () => {
-    const drivers = fakeDrivers({
+  it("records a failed query without destroying the run", async () => {    const drivers = fakeDrivers({
       search: {
         id: "flaky",
         async search({ query }) {
@@ -271,5 +270,92 @@ describe("SpecNode kinds", () => {
         kind as string,
       );
     }
+  });
+});
+
+describe("fetch node robustness", () => {
+  /** Swap the analyse node for a fetch node: fetch consumes the search results. */
+  function fetchSpec() {
+    const spec = defaultResearchSpec(0);
+    return {
+      ...spec,
+      nodes: spec.nodes.map((node) => (node.kind === "analyse" ? { ...node, kind: "fetch" as const } : node)),
+    };
+  }
+
+  it("survives a result whose url does not parse", async () => {
+    // Regression guard: the span name used to be built by `new URL(result.url)`
+    // OUTSIDE the per-page try, so one malformed url from a search driver threw
+    // past the catch and killed the whole fetch node: every page after it was
+    // never attempted and the run reported a dead node. Now the bad url costs
+    // exactly that one page and its well-formed neighbours still fetch.
+    const fetched: string[] = [];
+    const drivers = fakeDrivers({
+      search: {
+        id: "bad-urls",
+        async search() {
+          return [
+            { title: "broken", url: "not a url", snippet: "no scheme" },
+            { title: "good", url: "https://good.test/page", snippet: "fine" },
+          ];
+        },
+      },
+      fetch: {
+        id: "strict",
+        async fetch({ url }) {
+          fetched.push(url);
+          if (!URL.canParse(url)) throw new Error(`Invalid URL: ${url}`);
+          return { title: url, text: "page body" };
+        },
+      },
+    });
+    const sink = memorySink();
+    const result = await runSpec({ spec: fetchSpec(), goal: "g", drivers, sink, traceId: "t-bad-url" });
+
+    // The malformed url was attempted, so its failure is a page span of its own.
+    expect(fetched).toContain("not a url");
+    // Its well-formed neighbour is fetched on every attempt, not zero times.
+    expect(fetched.filter((url) => url === "https://good.test/page").length).toBeGreaterThan(0);
+
+    const pages = sink.spans.filter((s) => s.kind === "retrieval" && s.name.startsWith("fetch: "));
+    // One page span per attempt: nothing is skipped after the failure.
+    expect(pages).toHaveLength(fetched.length);
+    const broken = pages.filter((s) => s.status === "error");
+    expect(broken.length).toBeGreaterThan(0);
+    expect(broken.every((s) => s.name === "fetch: not a url")).toBe(true);
+    expect(broken[0]?.attributes?.url).toBe("not a url");
+    // The bad pages are counted against the run, not swallowed.
+    expect(result.errors.filter((message) => message.startsWith("Invalid URL: not a url")).length).toBe(
+      broken.length,
+    );
+
+    // The fetch node itself completes, and the answer is still produced.
+    expect(pages.filter((s) => s.status === "ok").length).toBeGreaterThan(0);
+    const fetchNodeSpan = sink.spans.find((s) => s.attributes?.arenaNodeId === "analyse-1");
+    expect(fetchNodeSpan?.status).toBe("ok");
+    expect(result.answer).toBe("final answer");
+  });
+
+  it("runs fetch nodes at all", async () => {
+    // Guard against the other direction: a fetch node that silently does nothing.
+    const sink = memorySink();
+    await runSpec({
+      spec: fetchSpec(),
+      goal: "g",
+      drivers: fakeDrivers({
+        fetch: {
+          id: "cache",
+          async fetch({ url }) {
+            return { title: url, text: "body" };
+          },
+        },
+      }),
+      sink,
+      traceId: "t-fetch",
+    });
+    const pages = sink.spans.filter((s) => s.kind === "retrieval" && s.name.startsWith("fetch: "));
+    expect(pages.length).toBeGreaterThan(0);
+    expect(pages.every((s) => s.status === "ok")).toBe(true);
+    expect(pages[0]?.attributes?.chars).toBe(4);
   });
 });

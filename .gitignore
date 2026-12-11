@@ -9,3 +9,6 @@ coverage/
 .vite/
 .env
 .env.local
+
+# self-improve loop state (local evidence workspace, not part of the product)
+.self-improve/

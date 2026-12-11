@@ -1,0 +1,522 @@
+# agentarena self-improvement log
+
+Ten iterations of the self-improve loop against this repo. Each iteration is one
+small, real change: a defect or measured problem found by reading the code,
+fixed, and proven with two **executed** arms of the same tree (baseline = source
+change stashed, candidate = source change applied). Nothing here is a claim the
+harness did not observe: every verdict below is built from the exit codes and
+stdout of `pnpm -r --no-bail run test`, `pnpm -r run build` and
+`pnpm -r run typecheck`, with the sha256 of that output recorded in the
+iteration's results file.
+
+Loop: `run` (Generator + adversarial Verifier) → `reflect` (Coach lesson) →
+`curate` → `evaluate` (isolated baseline/candidate arms on real cases) →
+`promote` (autonomy 2: owner-approved). Workspace state lives in
+`.self-improve/` (git-ignored). Evidence per iteration:
+`.self-improve/work/iter<N>/{baseline,current}/`.
+
+Baseline for iteration 1: 76 tests, typecheck clean.
+
+---
+
+## Iteration 1 — `subtreeOf` was O(n·subtree), recursive, and unordered
+
+**Stage that promoted it:** run `run_mxesylry_eb3d9390c93f` (verdict pass, 3/3
+checks) → lesson `lesson_mxesyr5p_31701d0c8695` → evaluate case
+`subtree-linearity` (baseline fail 0.50 → candidate pass 0.95, delta +0.450, no
+critical regression) → `promote --approve` → **brain v1**.
+
+**Problem.** `packages/schema/src/tree.ts` `subtreeOf(spanId, spans)` rebuilt the
+parent map and then resolved every visited node with `spans.find(...)` *inside*
+the recursion: O(n · subtree) per call. It also recursed once per node, so a
+20k-span session chain (pi writes one entry per step, chained) threw
+`RangeError: Maximum call stack size exceeded` — the whole view died. Child order
+was raw input order, so a derived subtree did not read like the tree above it,
+and a cyclic parent chain recursed forever.
+
+**Change.** `packages/schema/src/tree.ts:344` — build `byId` and `byParent` once,
+sort each child list by `start` (same order `buildForest` uses), and walk with an
+explicit stack plus a `seen` set.
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): `pnpm -r --no-bail run test`
+  exit 1 — 76 passed, 3 failed. The three failures are exactly the new
+  regression tests: `orders children by start time`, `survives a cyclic parent
+  chain`, `stays linear on a wide, deep trace` (the last one dies with
+  `RangeError: Maximum call stack size exceeded` at 20k spans).
+- Candidate arm: `pnpm -r run test` exit 0 — 79 passed, 0 failed;
+  `pnpm -r run build && pnpm -r run typecheck` exit 0.
+- Regression tests added: `packages/schema/test/tree.test.ts`
+  (`orders children by start time, like the tree above it`,
+  `survives a cyclic parent chain instead of recursing forever`,
+  `stays linear on a wide, deep trace`).
+
+
+## Iteration 2 — one malformed search url killed the whole fetch node
+
+**Stage that promoted it:** run `run_mxet5xku_a9f7534e3276` (verdict pass, 3/3,
+score 0.88) → lesson `lesson_mxet5ziy_908317fd53c0` → evaluate cases
+`fetch-bad-url` **and** the re-executed iteration-1 suite case
+`suite:lesson_mxesyr5p_31701d0c8695:subtree-linearity` (both 0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v2**.
+
+**Problem.** `packages/arena/src/runner.ts:203` built each page span's name with
+`new URL(result.url).host` on the line *before* the `try` meant to contain that
+page's failure. A search driver returns whatever the index held, so one url with
+no scheme threw out of the loop: every remaining page was skipped, the fetch node
+was recorded as `error`, and the downstream llm node was handed pages that were
+never fetched. Reproduced on the unmodified runner with a probe on the default
+spec (analyse swapped for fetch, one `"not a url"` result): `ERRORS:["Invalid
+URL"]`, zero page spans, node span `error`.
+
+**Change.** `packages/arena/src/runner.ts` — added `urlHost(url)` which falls back
+to the raw string when `new URL` throws, and used it for the span name so the
+parse can no longer escape the per-page `try`.
+
+**Evidence.**
+- Baseline arm (runner.ts stashed, new tests present): `pnpm -r --no-bail run
+  test` exit 1 — 80 passed, 1 failed: `survives a result whose url does not
+  parse` (`expected [] to include 'not a url'` — the fetch driver was never
+  reached). Note the second new test (`runs fetch nodes at all`) passes in both
+  arms by design: it guards the opposite direction, that fetch does something.
+- Candidate arm: `pnpm -r run test` exit 0 — 81 passed, 0 failed; typecheck
+  exit 0.
+- Tests added: `packages/arena/test/runner.test.ts` → `survives a result whose
+  url does not parse` (asserts the bad url is attempted, its neighbour still
+  fetches, one page span per attempt, the bad page is its own `error` span with
+  `attributes.url`, those errors are counted on the run, the node is `ok`, and
+  the answer is still produced) and `runs fetch nodes at all`.
+- Disclosure: this iteration's evaluation was recorded three times in 32.7
+  seconds, and the middle attempt was rejected by the evaluator itself. v1
+  (14:42:47, `passed: true`) graded both cases strictly — baseline `status:
+  fail`, score 0.50, delta 0.45. v2 (14:43:09, `passed: false`) was a rewrite that
+  relaxed the re-executed iteration-1 suite case's baseline to `status: pass`,
+  score 0.90, delta 0.05 even though that arm's test command exited 1; the
+  evaluator refused it with "baseline command witness for criterion
+  'tests-pass' exited 1, but the baseline verdict passed that criterion; a
+  witness must agree with its verdict". v3 (14:43:19, `passed: true`) restored
+  the strict verdict on both cases. All three records remain under
+  `.self-improve/evaluations/lesson_mxet5ziy_908317fd53c0/`, the rejection text
+  is in v2's `notes` on the suite case, and the promoted evidence is v3. Stated
+  plainly: for 22 seconds the record carried a grade the evidence had not
+  earned, and the gate — not the operator — caught it.
+
+## Iteration 3 — a bad request body answered "the server is broken"
+
+**Stage that promoted it:** run `run_mxete5zg_db20ffee1ca2` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxete9k9_ea8e820d2434` → evaluate case
+`server-client-faults` plus both re-executed suite cases (all 0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v3**.
+
+**Problem.** Two places in `packages/server/src/server.ts` made a client's
+mistake look like a server fault.
+1. `readJson` returned `JSON.parse(...)` unguarded, so one bad character in a
+   POST body threw into the generic catch and answered
+   `500 {"error":"internal"}`. A 500 is what a viewer retries or reports; the
+   request will fail identically forever.
+2. The DELETE handler used `rm(..., { force: true })`, which succeeds on a
+   missing file, so deleting a run that was never saved answered `200
+   {"deleted":…}`. The viewer drops a row it still has, and no client can tell
+   success from a no-op.
+
+Probed on the unmodified server (`port: 4599`, temp data dir):
+`malformed json -> 500 {"error":"internal",…}`, `delete missing -> 200
+{"deleted":"does-not-exist"}`, `delete again -> 200 …`.
+
+**Change.** `packages/server/src/server.ts` — a `ClientError` carrying an HTTP
+status and a stable code; `readJson` raises `400 invalid_json` (keeping the
+parse detail) and `413 body_too_large`; the top-level catch maps `ClientError`
+ahead of the 500; DELETE goes through `deleteRun()`, which reports whether a
+file was actually removed, so an unknown run is `404 run_not_found` and a real
+one succeeds exactly once.
+
+**Evidence.**
+- Baseline arm (server.ts stashed, new tests present): `pnpm -r --no-bail run
+  test` exit 1 — 82 passed, 3 failed: `rejects a body that is not JSON with 400
+  invalid_json`, `answers 404 when deleting a run that does not exist`,
+  `answers 200 exactly once for a run that exists`. (A fourth new test,
+  `still saves a well-formed run after rejecting a broken one`, passes in both
+  arms by design: it guards that the 400 path does not wedge the handler.)
+- Candidate arm: `pnpm -r run test` exit 0 — 85 passed, 0 failed; typecheck
+  exit 0.
+- Tests added: `packages/server/test/server.test.ts` → the four
+  `client faults are 4xx, not 500` cases.
+
+## Iteration 4 — a cwd filter that silently returned another project's session
+
+**Stage that promoted it:** run `run_mxethd2x_267930da182f` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxethio3_a4141eb37f2b` → evaluate case
+`session-cwd-filter` plus all three re-executed suite cases (4 cases, all 0.50 →
+0.95, no critical regression) → `promote --approve` → **brain v4**.
+
+**Problem.** `packages/pi-trace/src/discover.ts` documents `newestSessionFile`
+as "pick the newest session file for a cwd", but its cwd branch ended
+`return (matches[0] ?? files[0])!.file` — with no match it returned the globally
+newest file, which belongs to a *different* project. The viewer's "open this
+directory's latest run" therefore opened someone else's trace, and nothing in
+the response said the filter had matched nothing. Two smaller defects rode
+along: the scan broke after five matches instead of stopping at the first match
+in already-mtime-ordered input, and `readFirstLine` read a fixed 4 KiB window,
+so a header longer than that was truncated into an unparseable line.
+
+**Change.** `packages/pi-trace/src/discover.ts` — the cwd branch returns the
+first session whose header cwd matches exactly (files are already newest-first)
+and `null` when none does; a `sessionCwd()` helper treats an unreadable header as
+"not a match" instead of a bogus hit; `readFirstLine` grows its window 4 KiB →
+1 MiB until it finds the newline. `packages/server/src/server.ts` —
+`/api/sessions/newest` reports `{ file: null, cwd, matched: false }` on a
+filtered miss and `matched: true` on a hit, so "no sessions at all" and "this
+cwd has no sessions" are no longer the same answer.
+
+**Evidence.**
+- Baseline arm (both source files stashed, new tests present): `pnpm -r --no-bail
+  run test` exit 1 — 90 passed, 3 failed: the two `newestSessionFile` cases
+  (`returns null instead of another project's session when the cwd has none`,
+  `does not match a cwd that is only a prefix of another`) and the server case
+  (`says when a cwd filter matched nothing, rather than a neighbouring
+  session`).
+- Candidate arm: `pnpm -r run test` exit 0 — 93 passed, 0 failed; typecheck
+  exit 0.
+- Tests added: new `packages/pi-trace/test/discover.test.ts` (7 cases covering
+  listing order, filtered hit, filtered miss, prefix cwd, `decodeProjectDir`)
+  and one case in `packages/server/test/server.test.ts`.
+
+## Iteration 5 — a span with an unknown kind or status was accepted in silence
+
+**Stage that promoted it:** run `run_mxeto6up_7fdf5566f0fc` (verdict pass, 3/3,
+score 0.88) → lesson `lesson_mxetob3c_c003c0b4ec60` (curate: merge) → evaluate
+case `spans-unknown-kind` plus all four re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v5**.
+
+**Problem.** `packages/schema/src/types.ts:161` declares
+`TraceIssueCode = … | "unknown-kind" | "unknown-status" …` and exports
+`SPAN_KINDS` and `SPAN_STATUSES`, but nothing imported either list and
+`validateSpans` never emitted those codes. Probed on the unmodified tree with
+`kind: "telepathy"` and `status: "exploded"`:
+
+    issues: []
+    accepted: s1:telepathy:ok,s2:llm:exploded
+
+The viewer looks spans up in `KIND_COLOR` / `KIND_LABEL`
+(`apps/viewer/src/lib/format.ts:76`, `:56`), both `Record<SpanKind, …>`, so an
+unknown value indexes to `undefined`: no colour, no label, and — because no issue
+was raised — nothing saying why. A declared diagnostic that is never emitted is
+worse than no diagnostic: it is a promise the trace cannot keep.
+
+**Change.** `packages/schema/src/tree.ts` — `KIND_SET` / `STATUS_SET` built from
+the exported `SPAN_KINDS` / `SPAN_STATUSES` (so the validator cannot drift from
+the type again), and two warning issues in the per-span loop that quote the
+offending value. The span is kept: reporting is not dropping, and the text is
+still worth reading.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 94 passed, 2 failed
+  (`flags a kind outside SPAN_KINDS but keeps the span`,
+  `flags a status outside SPAN_STATUSES but keeps the span`).
+- Candidate arm: exit 0 — 96 passed, 0 failed; typecheck exit 0.
+- Third test, `accepts every kind and status the schema declares`, passes in both
+  arms by design: it pins that widening the validator does not start rejecting
+  legitimate spans.
+- Tests added: `packages/schema/test/tree.test.ts` → `describe("validateSpans
+  kind and status")`.
+
+## Iteration 6 — a missing built asset was answered with the app shell
+
+**Stage that promoted it:** run `run_mxetujul_a9082f0664d0` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxetujvl_bc93fb6939c3` (curate: merge) → evaluate
+case `static-spa-fallback` plus all five re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v6**.
+
+**Problem.** `packages/server/src/server.ts:403` `serveStatic` fell back to
+`index.html` for every path, whatever the content type. Probed against a fixture
+build:
+
+    /                     200 text/html        "<html>app shell</html>"
+    /runs/some-deep-route 200 text/html        "<html>app shell</html>"   right
+    /assets/index-abc.js  200 text/javascript  "export const x = 1;"      right
+    /assets/index-STALE.js 200 text/html       "<html>app shell</html>"   wrong
+    /favicon.ico          200 text/html        "<html>app shell</html>"   wrong
+
+Vite hashes chunk names on every build, so a browser holding a stale reference
+asks for `/assets/index-<old>.js` and receives HTML. The reported failure is
+"Expected a JavaScript module script but the server responded with a MIME type of
+text/html" — a blank page naming the wrong cause, and a 200 in every log, so
+neither the user nor a monitor sees a missing file.
+
+The same function's containment check was a string prefix
+(`!full.startsWith(resolve(root))`): for root `/tmp/p/viewer`, the relative path
+`../viewer-secret/secret.txt` resolves to `/tmp/p/viewer-secret/secret.txt`,
+which passes. WHATWG URL strips a literal `..` before this code runs, so it was
+not reachable over HTTP — the check simply did not mean what it said.
+
+**Change.** `packages/server/src/server.ts` — the fallback now applies only to
+navigations (`accept` contains `text/html`, or the path ends `.html`) and never
+under `assets/`; everything else that does not exist is a 404. Containment is a
+`resolve` + `sep`-bounded path relationship. `CONTENT_TYPES` hoisted to module
+scope, and `serveStatic` is exported so the guard is testable without going
+through the URL parser.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 98 passed, 3 failed:
+  `answers 404 for a missing asset instead of the app shell` and `answers 404 for
+  a missing file at the root` (`expected 200 to be 404`), and `does not serve a
+  file from a sibling of the viewer root` (`TypeError: serveStatic is not a
+  function` — it fails because the function is new to the exports, *not* because
+  the old guard admitted the file; recorded as such rather than dressed up).
+- Candidate arm: exit 0 — 101 passed, 0 failed; typecheck exit 0.
+- Two of the five new tests pass in both arms by design: they pin the behaviour
+  that must not change (the shell at `/` and on a client-side route, and a real
+  asset served with its own content type).
+- Tests added: `packages/server/test/static.test.ts` (5 cases over a real server
+  with a fixture viewer directory).
+
+## Iteration 7 — ingest answered 201 for ids it could not serve back, and 500 for ones it merely disliked
+
+**Stage that promoted it:** run `run_mxeu0lx8_d24467798ac2` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxeu0lya_abc639764d52` (curate: merge) → evaluate
+case `ingest-id-contract` plus all six re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v7**.
+
+**Problem.** `POST /api/runs` (`packages/server/src/server.ts:174`) checked only
+that the body was an object with a `spans` array, then wrote
+`runs/<safeName(id)>.json`. `safeName` strips everything outside
+`[a-zA-Z0-9._-]`, so the stored id and the answered id could differ. Probed
+against a live server:
+
+    no id          -> 500 {"error":"internal","message":"Cannot read properties of undefined (reading 'replace')"}
+    numeric id     -> 500 {"error":"internal","message":"id.replace is not a function"}
+    id with slash  -> 201 {"id":"a/b"}
+
+and on the same data directory:
+
+    save a/b (name "slash one")      -> 201 {"id":"a/b"}
+    save a_b (name "underscore one") -> 201 {"id":"a_b"}
+    listed ids                       -> ["a_b:underscore one"]
+    GET a/b                          -> "underscore one"
+
+Two runs, one file, the first silently gone — the caller was told 201 both times.
+The read path had the mirror-image fault: `decodeURIComponent("%E0%A4%A")` threw
+`URI malformed` into the generic catch, answering `500 internal` for a URL the
+client mangled, which the viewer renders as "server offline".
+
+**Change.** `packages/server/src/server.ts` — `traceProblem(trace)` returns the
+reason a posted trace is unstorable, and the POST answers `400 invalid_trace`
+with that reason: `spans` must be an array, `id` must be a non-empty string that
+`safeName` leaves untouched (letters, digits, dot, dash, underscore, ≤160 chars).
+A `readId(raw)` helper decodes path segments and raises `400 invalid_id` instead
+of throwing; both run routes use it.
+
+Re-probed after the change: `no id -> 400 …trace.id must be a non-empty string`,
+`numeric -> 400`, `a/b -> 400 …not storable as given`, `%E0%A4%A -> 400
+invalid_id`.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 102 passed, 4 failed:
+  `answers 400 when the trace has no id, instead of 500`,
+  `answers 400 for a non-string id, instead of 500`,
+  `refuses an id that would be rewritten on the way to disk`,
+  `answers 400 for malformed percent-encoding in a run id`.
+- Candidate arm: exit 0 — 106 passed, 0 failed; typecheck exit 0.
+- One of the five new cases, `keeps two runs with different ids apart`, passes in
+  both arms by design: two *collision-free* ids always worked, and that must stay
+  true.
+- Tests added: `packages/server/test/server.test.ts` → `describe("ingest accepts
+  only ids it can serve back")`.
+
+## Iteration 8 — live span ingest accepted anything, and the viewer then showed nothing
+
+**Stage that promoted it:** run `run_mxeu3rxo_7fc7dc59d065` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxeu3ryk_9fa7c87384ae` (curate: merge) → evaluate
+case `live-span-shape` plus all seven re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v8**.
+
+**Problem.** `POST /api/runs/<id>/spans` (`packages/server/src/server.ts:221`)
+spread every posted item into the run's span index and answered
+`202 {"accepted":n}` without checking that an item was a span. Probed on a live
+run:
+
+    span with no kind -> 202 {"accepted":1}
+    span null         -> 202 {"accepted":1}
+    span "hello"      -> 202 {"accepted":1}
+    stored spans      -> [["s1",null],[null,null]]
+
+On the read side those spans do not just look wrong, they erase the tree:
+`buildForest` keys by `span.id`, every id-less span collides on the `undefined`
+key and becomes its own parent, so the forest and the timeline both come back
+empty while the totals still count two spans:
+
+    buildForest ok: []
+    timeline ok: []
+    totals: {"spanCount":2, ..., "durationMs":0, "busyMs":0}
+
+The server said 202 accepted; the viewer said "No spans". The arena's own span
+recorder always fills these fields, but this route is what a third-party harness
+posts to — and the server is the last place that can say "that is not a span"
+while the caller is still listening.
+
+**Change.** `packages/server/src/server.ts` — `spanProblem(spans)` checks the
+whole batch before anything is stored and the route answers
+`400 invalid_span` naming the index and the field: each item must be an object
+with a non-empty string `id`, a string `name`, a finite `start`, and a
+`kind` / `status` from the exported `SPAN_KINDS` / `SPAN_STATUSES`. Atomic, so a
+caller never has to guess which half of a batch landed.
+
+Re-probed: `no kind -> 400 span at index 0 (s1) has unknown kind "undefined"`,
+`null -> 400 span at index 0 is not an object`, `stored spans -> []`.
+
+**Evidence.**
+- Baseline arm: `pnpm -r --no-bail run test` exit 1 — 107 passed, 3 failed:
+  `answers 400 for a batch containing a span with no id`, `stores nothing when
+  any span in the batch is rejected`, `answers 400 for a kind or status outside
+  the declared unions`.
+- Candidate arm: exit 0 — 110 passed, 0 failed; typecheck exit 0.
+- `still accepts a well-formed batch` passes in both arms by design: the happy
+  path had to keep working.
+- Tests added: `packages/server/test/server.test.ts` → `describe("live span
+  ingest rejects what is not a span")`. One test bug of mine was caught here and
+  fixed before recording evidence: the atomicity check first read
+  `GET /api/runs/<liveId>`, which 404s because a live run only reaches disk at
+  `finish`; it now finishes the run, then reads it back.
+
+---
+
+## Iteration 9 — the sidebar labelled every project with a path that does not exist
+
+**Stage that promoted it:** run `run_mxeuavxp_8bba850a7d7a` (verdict pass, 3/3
+checks, score 0.90) → lesson `lesson_mxeub1ta_72e209f6a5b9` → evaluate case
+`session-cwd-label` (baseline fail 0.50 → candidate pass 0.95, delta +0.450, no
+critical regression; all 8 earlier suite cases still pass) → `promote --approve`
+→ **brain v9**.
+
+**Problem.** pi stores one session directory per cwd with both `/` and a literal
+`-` written as `-`, so the directory name is not reversible.
+`packages/pi-trace/src/discover.ts:31` `decodeProjectDir` turned *every* `-`
+into `/`, and `apps/viewer/src/components/Sidebar.tsx:152` used that as the
+heading of each project group. On this machine
+`--home-haojunsecondbrain-.orca-bots-small-fish-delegate--` is a real project at
+`/home/ha…/.orca/bots/small-fish-delegate`, and the sidebar advertised
+`/home/ha…/.orca/bots/small/fish/delegate` — a path that has never existed.
+Measured over the 33 session files under `~/.pi/agent/sessions`: **23 decoded to
+a path different from the cwd their own header records**; 0 headers were
+unreadable. The correct value was already being read by `sessionCwd`
+(discover.ts:126) for the `?cwd=` filter; the listing never asked for it.
+
+**Change.** `listSessionFiles(root, { withCwd })` now attaches the header `cwd`
+(`SessionFileInfo.cwd?: string | null`), reading one header per project
+directory rather than per file (12 opens instead of 33 here) and retrying a
+truncated first file against its siblings; `decodeProjectDir` is documented as a
+lossy fallback. `GET /api/sessions` (`packages/server/src/server.ts:124`) asks
+for `withCwd`. The viewer type gains `cwd?: string | null` and the sidebar labels
+a group with `sessionCwdLabel(file) = file.cwd ?? file.cwdGuess`.
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): exit 1 — 112 passed,
+  4 failed: the three new `pi-trace` tests (`reports the header cwd instead of
+  the lossy directory decode`, `reports null when a project has no readable
+  header`, `falls back to a sibling's cwd when the first header is unreadable`)
+  and the new server test (`lists the cwd each session header recorded, not the
+  decoded directory name`); the failures read `expected undefined to be
+  '/home/u/small-fish'`.
+- Candidate arm: exit 0 — 116 passed, 0 failed; build + typecheck exit 0.
+- Real-machine probe over the actual session root with the built package:
+  `files=33 disagreements=23 nullCwd=0` before the fix was consumed by the
+  sidebar; after the change every group label is the header cwd.
+- Five regression tests: 4 in `packages/pi-trace/test/discover.test.ts`
+  (including `is lossy for a path that contains a dash`, which pins the
+  documented limitation) and 1 in `packages/server/test/server.test.ts`.
+## Iteration 10 — a run that could not be read back was reported as a run that never existed
+
+**Stage that promoted it:** run `run_mxeule3v_23313a9a3f20` (verdict pass, 3/3,
+score 0.90) → lesson `lesson_mxeulhdj_9db9cd7fa2f8` (curate: merge) → evaluate
+case `run-read-back` plus all nine re-executed suite cases (0.50 → 0.95, no
+critical regression) → `promote --approve` → **brain v10**.
+
+**Problem.** `packages/server/src/server.ts` had one helper for reading a saved
+run and its entire error handling was `catch { return null }`. That collapses
+two different facts — *there is no such file* and *the file is there and will not
+parse* — into one `null`, which the route answered as `404 run_not_found`. A
+process killed between `writeFile`'s open and close leaves a truncated JSON file
+under the run's real name, so the server then pointed the operator at their URL
+instead of at the interrupted write. `listRuns` failed in the other direction:
+its `catch { continue }` skipped unparseable files silently, so the run vanished
+from the sidebar with the file still sitting on disk and nothing anywhere saying
+why. The write half had the same shape — `saveTrace` wrote in place with a single
+`writeFile`, which is both how a reader can observe a prefix of the JSON and how
+the truncated files above get made.
+
+Probed on the unmodified tree, good run and truncated file in the same directory:
+
+    GET /api/runs      -> 200 {"runs":[{"id":"good",...}]}   # bad.json silently absent
+    GET /api/runs/bad  -> 404 {"error":"run_not_found","id":"bad"}
+
+**Change.** `loadRun` returns `{ trace }` or `{ problem: "missing" | "unreadable",
+message }`; the route answers `404 run_not_found` for the first and
+`500 run_unreadable` naming the file for the second. `listRuns` returns
+`{ runs, unreadable }` and `GET /api/runs` carries `unreadable` (omitted entirely
+when every file reads back, so the normal response is unchanged). `saveTrace`
+writes a sibling `.name.json.<pid>.<ts>.tmp`, fsyncs it, then renames — atomic
+within a directory — and removes the temp file if the rename fails.
+
+Re-probed on the patched tree:
+
+    GET /api/runs      -> 200 {"runs":[good], "unreadable":[{"file":"bad.json","message":"bad.json: ..."}]}
+    GET /api/runs/bad  -> 500 {"error":"run_unreadable","id":"bad","message":"could not parse .../bad.json: ..."}
+    runs dir after a live run finishes -> bad.json,good.json     (no .tmp left behind)
+
+**Evidence.**
+- Baseline arm (source stashed, new tests present): exit 1 — 121 passed,
+  2 failed: `answers 500 for a truncated file instead of 404 run_not_found`
+  (`AssertionError: expected 404 to be 500`) and `lists the runs it can read and
+  names the ones it cannot`. Typecheck exit 0 in both arms.
+- Candidate arm: exit 0 — 123 passed, 0 failed.
+- One real gap was caught while writing the tests and fixed in the source, not
+  the test: the `unreadable` entry carried the bare JSON parse error
+  (`Expected ',' or '}' after property value in JSON at position 14`), which says
+  what went wrong but not *which* of a hundred runs it happened to. `listRuns`
+  now prefixes `file: `, and the test asserts on the file name.
+- Seven regression tests in `packages/server/test/server.test.ts`: two describes
+  (`a stored run that cannot be read back`, `saving a run is atomic`) covering
+  the 500-vs-404 split, the unreadable list and its absence on a clean
+  directory, delete-404, no leftover `.tmp`, and a direct read of the on-disk
+  file proving it parses with all 20 spans.
+
+---
+
+## Summary
+
+Ten iterations, ten promotions, one branch. Brain accumulated v1 → v10 with every
+lesson accepted, and each iteration re-executed the whole earlier suite as
+regression cases rather than assuming it still held (iterations 2–10 each carry
+between 1 and 9 `suite:` cases in their evaluation, all pass in the candidate
+arm, all red in the baseline arm because the baseline arm runs the new tests).
+
+| # | Defect | Where | Tests before → after |
+| --- | --- | --- | --- |
+| 1 | `subtreeOf` O(n·subtree), recursive, sibling order from Map | `packages/schema/src/tree.ts` | 76 → 79 |
+| 2 | malformed search URL threw outside the per-page `try` | `packages/arena/src/runner.ts` | 80 → 81 |
+| 3 | bad request body answered 500; delete answered 200 for nothing | `packages/server/src/server.ts` | 82 → 85 |
+| 4 | `?cwd=` filter returned another project's session | `packages/pi-trace/src/discover.ts` | 90 → 93 |
+| 5 | unknown span kind/status accepted silently | `packages/schema/src/tree.ts` | 94 → 96 |
+| 6 | missing built asset answered with the SPA shell (wrong MIME, 200) | `packages/server/src/server.ts` | 98 → 101 |
+| 7 | ingest 201 for ids it could not serve back, 500 for ones it disliked | `packages/server/src/server.ts` | 102 → 106 |
+| 8 | live span ingest accepted anything, viewer then showed nothing | `packages/server/src/server.ts` | 107 → 110 |
+| 9 | sidebar labelled projects with a path that does not exist | `packages/pi-trace`, `apps/viewer` | 112 → 116 |
+| 10 | truncated run reported as a non-existent run; non-atomic write | `packages/server/src/server.ts` | 121 → 123 |
+
+Final state: `pnpm -r run test` 123 passed / 0 failed across four packages,
+`pnpm -r run build` and `pnpm -r run typecheck` clean.
+
+Two notes on honesty of the record. Iteration 10's source change was first
+committed under iteration 9's message with no tests and no log entry; it was
+reset before pushing and rebuilt as a proper iteration with executed arms, its
+own tests and its own entry. And in iteration 10 a test exposed a real gap in my
+own fix (the unreadable-run message named the parse error but not the file) —
+the source was changed, not the test.
+
+Every figure in the before/after column is the passed-test total that
+iteration's own two arms reported — baseline arm (source stashed, that
+iteration's new tests present and failing) → candidate arm — so each row can be
+checked against `.self-improve/work/iter<N>/{baseline,current}/tests.txt` without
+reading any other row. Failing counts are in the per-iteration sections, with the
+exit codes and the sha256 of the output each verdict came from. Iteration 1's
+before-figure, 76, is therefore also the pre-existing suite size.

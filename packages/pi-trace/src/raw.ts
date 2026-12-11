@@ -73,6 +73,13 @@ export interface RawMessage {
   role?: string;
   content?: string | RawContentBlock[];
   timestamp?: number;
+  /**
+   * How long the work behind this message took, in ms. Present on assistant
+   * messages (the model call) and on `toolResult` messages (the tool run), and
+   * it is what the adapters place a span with. Absent in files recorded before
+   * the field was written, so every reader must keep a fallback.
+   */
+  durationMs?: number;
   // assistant
   api?: string;
   provider?: string;
