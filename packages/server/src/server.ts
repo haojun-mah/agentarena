@@ -207,10 +207,16 @@ export async function startServer(options: ServerOptions = {}): Promise<AgentAre
       const id = readId(runMatch[1]!);
       // Report what was actually removed. `force: true` makes rm succeed on a
       // missing file, which used to answer 200 {deleted} for a run that was
-      // never there -- a viewer would drop a row it still had on disk.
+      // never there -- a viewer would drop a row it still had on disk. The other
+      // half of the same rule: a delete that FAILED must not answer 404, because
+      // that is the answer for "was never there" and the viewer acts on it.
       const deleted = await deleteRun(runsDir, id);
-      if (!deleted) {
+      if (deleted.status === "missing") {
         sendJson(res, 404, { error: "run_not_found", id });
+        return;
+      }
+      if (deleted.status === "failed") {
+        sendJson(res, 500, { error: "run_delete_failed", id, message: deleted.message });
         return;
       }
       sendJson(res, 200, { deleted: id });
@@ -459,13 +465,32 @@ async function loadRun(runsDir: string, id: string): Promise<LoadResult> {
   }
 }
 
-/** Remove a saved run; false when there was nothing to remove. */
-async function deleteRun(runsDir: string, id: string): Promise<boolean> {
+/**
+ * Remove a saved run, saying which of the three outcomes happened.
+ *
+ * `false` used to stand for both "there was nothing to remove" and "it could not
+ * be removed", so a read-only runs directory answered 404 run_not_found for a run
+ * whose file was still sitting on disk: the viewer dropped the row, and GET on
+ * the same id went on answering 200. The GET path already splits missing from
+ * unreadable; this keeps the same two apart for delete.
+ */
+type DeleteResult =
+  | { status: "deleted" }
+  | { status: "missing" }
+  | { status: "failed"; message: string };
+
+async function deleteRun(runsDir: string, id: string): Promise<DeleteResult> {
+  const file = join(runsDir, `${safeName(id)}.json`);
   try {
-    await rm(join(runsDir, `${safeName(id)}.json`), { force: false });
-    return true;
-  } catch {
-    return false;
+    await rm(file, { force: false });
+    return { status: "deleted" };
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    // ENOENT is the honest "it was already gone", which is a 404 for the caller.
+    // Everything else (EACCES on the directory, EISDIR, EROFS) means the file may
+    // still be there, and saying "not found" would be a lie the viewer acts on.
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+    return { status: "failed", message: `could not remove ${file}: ${(error as Error).message}` };
   }
 }
 

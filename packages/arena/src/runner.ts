@@ -1,5 +1,7 @@
 import {
+  MAX_LOOP_PASSES,
   executionOrder,
+  nodeLimit,
   validateSpec,
   type ArenaSpec,
   type SpecNode,
@@ -63,9 +65,6 @@ export interface RunResult {
   errors: string[];
 }
 
-/** Guards against a graph that loops more than its declared rounds. */
-const HARD_ROUND_LIMIT = 12;
-
 interface NodeOutcome {
   output: string;
   queries?: string[];
@@ -125,7 +124,15 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
     round: String(rounds),
   });
 
-  /** Body nodes of a loop: everything downstream of it that is not the output. */
+  /**
+   * Nodes a loop runs directly: everything reachable from it over `next` edges
+   * that is not the output, not an input, and not inside a nested loop.
+   *
+   * Descent stops at a nested loop, because that loop owns its own body — the old
+   * version claimed everything below either loop, so an inner loop was executed
+   * once per outer round as an ordinary node and its own rounds never ran: a
+   * graph declaring 2 outer x 3 inner passes executed two.
+   */
   const loopBody = (loop: SpecNode): SpecNode[] => {
     const forward = new Map<string, string[]>();
     for (const edge of spec.edges) {
@@ -143,7 +150,10 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
       const node = byId.get(id);
       if (!node) continue;
       if (node.kind === "output" || node.kind === "input") continue;
+      // A nested loop is part of this body (it must run once per outer round),
+      // but its own body belongs to it, so the walk does not descend into it.
       body.push(node);
+      if (node.kind === "loop") continue;
       for (const next of forward.get(id) ?? []) queue.push(next);
     }
     // Stable order: keyboard order of the graph, not visit order.
@@ -175,7 +185,7 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
           break;
         }
         case "search": {
-          const limit = Number(node.config?.limit ?? 5);
+          const limit = nodeLimit(node) ?? 5;
           const batch = queries.length > 0 ? queries : [goal];
           const collected: SearchResult[] = [];
           for (const query of batch) {
@@ -203,7 +213,7 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
         case "fetch": {
           if (!drivers.fetch) throw new Error("no fetch driver configured");
           const pages: string[] = [];
-          for (const result of results.slice(0, Number(node.config?.limit ?? 3))) {
+          for (const result of results.slice(0, nodeLimit(node) ?? 3)) {
             checkAborted();
             // Search drivers hand back whatever the index contained, and a URL
             // that does not parse must cost this one page, not the node: the
@@ -260,13 +270,77 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
     }
   };
 
+  /**
+   * Run a loop: its body, `maxRounds` times, then return.
+   *
+   * Recursive so nesting is real — a loop in the body goes through this same
+   * function once per outer round, with its own round count. The old version ran
+   * every body node flat, so a nested loop's rounds were never executed. The
+   * ceiling on total passes is validated up front (`MAX_LOOP_PASSES`), and hitting
+   * it here means a graph that skipped validation: it is refused rather than
+   * silently truncated, which is what the old `Math.min(maxRounds, 12)` did.
+   */
+  const runLoop = async (node: SpecNode, parentId: string): Promise<void> => {
+    const body = loopBody(node);
+    const maxRounds = Math.max(1, node.maxRounds ?? 1);
+    if (maxRounds > MAX_LOOP_PASSES) {
+      throw new Error(
+        `Loop "${node.title}" declares ${maxRounds} rounds, over the ${MAX_LOOP_PASSES}-pass limit for one run`,
+      );
+    }
+    const loopSpan = recorder.start({
+      parentId,
+      kind: "loop",
+      name: node.title,
+      attributes: { arenaNodeId: node.id, maxRounds, body: body.map((n) => n.id) },
+    });
+    let roundsHere = 0;
+    try {
+      for (let round = 1; round <= maxRounds; round++) {
+        roundsHere = round;
+        rounds = round;
+        const roundSpan = recorder.start({
+          parentId: loopSpan.id,
+          kind: "node",
+          name: `round ${round}`,
+          attributes: { arenaNodeId: node.id, round },
+        });
+        let failed = false;
+        for (const inner of body) {
+          try {
+            if (inner.kind === "loop") await runLoop(inner, roundSpan.id);
+            else await runNode(inner, roundSpan.id);
+          } catch {
+            // Body failure ends this loop but still produces an answer.
+            recorder.finish(roundSpan.id, "error", { round });
+            failed = true;
+            break;
+          }
+        }
+        if (!failed) recorder.finish(roundSpan.id, "ok", { round });
+        if (failed) break;
+      }
+      // `roundsCompleted` on a loop span is how many times THIS loop's body ran,
+      // which is what a nested loop multiplies by its enclosing rounds.
+      recorder.finish(loopSpan.id, "ok", { roundsCompleted: roundsHere });
+    } catch (error) {
+      recorder.finish(loopSpan.id, "error", { roundsCompleted: roundsHere });
+      throw error;
+    }
+  };
+
   // Nodes owned by a loop body must NOT also run at top level: the loop runs
   // them, once per round. Executing them here as well would double the work of
   // every loop (and was the first bug this runner had).
   const ownedByLoop = new Set<string>();
+  const claim = (loop: SpecNode): void => {
+    for (const inner of loopBody(loop)) {
+      if (inner.kind === "loop") claim(inner);
+      ownedByLoop.add(inner.id);
+    }
+  };
   for (const node of order) {
-    if (node.kind !== "loop") continue;
-    for (const inner of loopBody(node)) ownedByLoop.add(inner.id);
+    if (node.kind === "loop") claim(node);
   }
 
   try {
@@ -274,36 +348,7 @@ export async function runSpec(options: RunOptions): Promise<RunResult> {
       checkAborted();
       if (ownedByLoop.has(node.id)) continue;
       if (node.kind === "loop") {
-        const body = loopBody(node);
-        const maxRounds = Math.min(node.maxRounds ?? 1, HARD_ROUND_LIMIT);
-        const loopSpan = recorder.start({
-          parentId: root.id,
-          kind: "loop",
-          name: node.title,
-          attributes: { arenaNodeId: node.id, maxRounds, body: body.map((n) => n.id) },
-        });
-        let failed = false;
-        for (let round = 1; round <= maxRounds; round++) {
-          rounds = round;
-          recorder.record({
-            parentId: loopSpan.id,
-            kind: "node",
-            name: `round ${round}`,
-            attributes: { arenaNodeId: node.id, round },
-          });
-          for (const inner of body) {
-            try {
-              await runNode(inner, loopSpan.id);
-            } catch {
-              // Body failure ends the loop but still produces an answer.
-              failed = true;
-              break;
-            }
-          }
-          if (failed) break;
-        }
-        // Rounds are stored directly; nothing to add. Close with the count.
-        recorder.finish(loopSpan.id, "ok", { roundsCompleted: rounds });
+        await runLoop(node, root.id);
         continue;
       }
       if (node.kind === "input") {

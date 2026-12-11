@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Span } from "@agentarena/schema";
@@ -534,6 +534,67 @@ describe("saving a run is atomic", () => {
     const raw = await readFile(join(dataDir, "runs", `${traceId}.json`), "utf8");
     expect(() => JSON.parse(raw)).not.toThrow();
     expect(JSON.parse(raw).spans).toHaveLength(20);
+  });
+});
+
+describe("deleting a run reports why it failed", () => {
+  /**
+   * A run file that exists but cannot be unlinked.
+   *
+   * `unlink` needs write permission on the *directory*, not the file, so making
+   * runs/ read-only is how a delete fails while the file is still right there.
+   * deleteRun used to swallow every error into `false`, so this answered 404
+   * run_not_found -- the viewer dropped the row while the file stayed on disk,
+   * and an operator had no way to learn that the delete had failed. GET on the
+   * same id already splits missing from unreadable; DELETE now does too.
+   */
+  async function withReadOnlyRuns<T>(body: () => Promise<T>): Promise<T> {
+    const runs = join(dataDir, "runs");
+    await chmod(runs, 0o555);
+    try {
+      return await body();
+    } finally {
+      await chmod(runs, 0o755);
+    }
+  }
+
+  // Root bypasses the permission bits, so a read-only directory removes nothing
+  // and the fixture would assert on a state it cannot create. Skip there rather
+  // than pass trivially or fail for the wrong reason; CI runs as a normal user.
+  const needsPermissionChecks = process.getuid?.() !== 0;
+
+  it.skipIf(!needsPermissionChecks)("answers 500 run_delete_failed when the file exists but cannot be removed", async () => {
+    await json("/api/runs", post("/api/runs", { id: "locked", name: "locked", spans: [span({ id: "a" })] }));
+
+    const failed = await withReadOnlyRuns(() => json("/api/runs/locked", { method: "DELETE" }));
+
+    expect(failed.status).toBe(500);
+    expect(failed.body.error).toBe("run_delete_failed");
+    expect(failed.body.id).toBe("locked");
+    expect(String(failed.body.message)).toContain("locked.json");
+  });
+
+  it.skipIf(!needsPermissionChecks)("leaves a run readable when its delete failed, and says the delete failed", async () => {
+    // The point of the 500: the caller must be able to trust that a 5xx delete
+    // removed nothing, and that a 404 means the file is genuinely gone. A
+    // correct-looking 404 here is exactly what let the viewer drop a live row.
+    await json("/api/runs", post("/api/runs", { id: "kept", name: "kept", spans: [span({ id: "a" })] }));
+
+    const failed = await withReadOnlyRuns(() => json("/api/runs/kept", { method: "DELETE" }));
+    expect(failed.status).toBe(500);
+
+    const still = await json("/api/runs/kept");
+    expect(still.status).toBe(200);
+    expect(still.body.trace.id).toBe("kept");
+  });
+
+  it("still answers 404 for an absent run, even when the directory would refuse a delete", async () => {
+    // ENOENT must stay "missing" rather than becoming a delete failure: a
+    // read-only data dir is a real state (a mounted volume), and every absent
+    // id would otherwise answer 500.
+    const missing = await withReadOnlyRuns(() => json("/api/runs/never-there", { method: "DELETE" }));
+    expect(missing.status).toBe(404);
+    expect(missing.body.error).toBe("run_not_found");
   });
 });
 

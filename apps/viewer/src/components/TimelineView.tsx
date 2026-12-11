@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { Trace } from "@agentarena/schema";
-import { flattenForest, buildForest, buildTimelineRows } from "@agentarena/schema";
+import { spanExtent, flattenForest, buildForest, buildTimelineRows } from "@agentarena/schema";
 import { formatDuration, KIND_COLOR, KIND_LABEL } from "../lib/format.js";
 import { hoverSpan, selectSpan, useViewerSelector } from "../lib/index.js";
 
@@ -21,10 +21,14 @@ export function TimelineView({ trace }: { trace: Trace }) {
   const { rows, origin, span, ticks } = useMemo(() => {
     const ordered = flattenForest(buildForest(trace.spans)).map((n) => n.span);
     const rowsLocal = buildTimelineRows(ordered);
-    const starts = ordered.map((s) => s.start);
-    const ends = ordered.map((s) => (s.end === null ? trace.endedAt ?? Date.now() : s.end));
-    const min = starts.length ? Math.min(...starts) : trace.startedAt;
-    const max = ends.length ? Math.max(...ends) : min + 1;
+    // One loop over the spans, not two spreads: `Math.min(...starts)` blows the
+    // stack at ~130k spans, which the server's 32 MiB body cap admits and the
+    // uncapped session loader exceeds routinely on a long session. The timeline
+    // is the default view above LARGE_TRACE_SPANS, so this threw on exactly the
+    // traces the viewer was designed to read.
+    const extent = spanExtent(ordered, trace.endedAt ?? Date.now());
+    const min = extent ? extent.min : trace.startedAt;
+    const max = extent ? extent.max : min + 1;
     const total = Math.max(max - min, 1);
     const tickValues = Array.from({ length: TICKS + 1 }, (_, i) => {
       const at = min + (total * i) / TICKS;
