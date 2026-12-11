@@ -176,3 +176,57 @@ first"). #3 passed only because it has no viewer tests.
 
 Left unfixed as agreed: O4 (additive shape drift), O6 (TUI panic hook), the NICE
 list, and the `orca.rs` duplication, which wants a workspace root.
+
+## Round 3 and the audit record (second pass)
+
+Logged after the first four merges. `main` is at `286caa9`; **no open PRs remain**.
+
+| # | Merge commit | Note |
+|---|---|---|
+| 6 | `7c6546b` | PR #7 — round 3 (brain v20). Rebased onto `main`, which surfaced a *semantic* conflict, not a textual one. |
+| 7 | `1611310` | PR #4 — round-1 audit |
+| 8 | `fcf123f` | PR #6 — round-2 audit |
+| 9 | `286caa9` | PR #8 — round-3 audit |
+
+### Round 2 and round 3 disagreed about where a trace is repaired
+
+Round 2 materialised derived totals **at write time** (`withTotals` wrapping
+`saveTrace`, `loadRun` and `listRuns`). Round 3's premise is the opposite: the file
+is the producer's record and repair happens **on the way out**. Both cannot hold —
+once round 2 had filled totals on save, `GET /api/runs/:id` could never report a
+repair, because there was nothing left to repair. Two of round 3's own tests caught
+exactly that after the rebase ("names what it had to repair instead of silently
+cleaning the trace", "still stores what it was given, comments and all").
+
+Resolved in favour of round 3's boundary, and `withTotals` was **removed** rather
+than kept beside it: `readableTrace` rebuilds every summary field from the spans
+(including totals) in `listRuns` and on GET, so the sidebar still never sees
+`undefined`, and it additionally repairs `source`, `name`/`id` and the time window
+that round 2 left alone. Two mechanisms for one rule is how they drift. Recorded as
+its own commit (`c57b1aa`) so the decision is reviewable rather than buried in a
+rebase.
+
+The rebase also needed the usual textual work: `packages/schema/src/index.ts`
+needed both sides' exports (turns, `TraceRepair`, the four loop-bound symbols).
+
+### The audits were not edited
+
+Each of #4/#6/#8 adds exactly one new file and touches nothing else. All three were
+rebased onto the merged `main` so CI would test the real tree, and the audit text is
+**byte-identical before and after** — verified by blob SHA, not by eye:
+
+| PR | File | Blob before | Blob after |
+|---|---|---|---|
+| #4 | `AUDIT-REPORT.md` | `6b59e02` | `6b59e02` |
+| #6 | `AUDIT-REPORT-R2.md` | `68f12e2` | `68f12e2` |
+| #8 | `AUDIT-REPORT-R3.md` | `4cba059` | `4cba059` |
+
+### Final state of main (`286caa9`, fresh clone)
+
+| Gate | Result |
+|---|---|
+| `pnpm typecheck` | 5/5 Done |
+| `pnpm test` | **239** (91+36+34+27+51) |
+| `pnpm build` | exit 0 |
+| `cargo test` | **85** (51 core + 22 bin + 12 poc) |
+| CI on main | green on every merge |
