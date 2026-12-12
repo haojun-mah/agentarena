@@ -110,8 +110,10 @@ If you send a *partial* `totals`, every number you sent is kept and only the
 missing keys are derived — so `{"totals":{"cost":0.42}}` is a valid payload, and
 `{"errors":0}` means "none", not "derive it". Sending totals is only worth it
 when your arithmetic is better than the spans' own (a billed cost that is not
-recoverable from per-span usage). The file on disk keeps exactly what you sent
-either way.
+recoverable from per-span usage). The node server stores the body verbatim;
+the Rust server stores it through its typed model, so unknown extra fields
+are dropped there and derived totals are materialized into the file. Both
+serve the same numbers back.
 
 **`traceId` is optional on every span.** It is filled in from the run's `id`.
 So are `parentId` (`null`), `status` (`ok`), `kind` (`custom`) and `name` (`""`).
