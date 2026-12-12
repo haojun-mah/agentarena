@@ -69,10 +69,11 @@ curl -s -X POST localhost:4477/api/sessions/load \
 ## Architecture
 
 ```
-packages/schema     the trace model: spans, trees, graphs, totals, validation
-packages/pi-trace   pi session JSONL → trace (adapter + session discovery)
-packages/server     local trace server: ingest, store, serve, SSE
-apps/viewer         React + xyflow UI (graph / timeline / tree / detail)
+packages/schema        the trace model: spans, trees, graphs, totals, validation
+packages/pi-trace      pi session JSONL → trace (adapter + session discovery)
+packages/claude-trace  Claude Code transcript JSONL → trace (second harness)
+packages/server        local trace server: ingest, store, serve, SSE
+apps/viewer            React + xyflow UI (graph / timeline / tree / detail)
 ```
 
 The trace model is the contract. Anything that can emit spans can be visualised,
@@ -124,10 +125,31 @@ fixture for exactly this reason.
 A live capture extension will record true streaming latency via
 `tool_execution_end`/`turn_end` events, which no file-based adapter can recover.
 
+## A second harness
+
+`packages/claude-trace` reads Claude Code's transcripts (`~/.claude/projects/*/*.jsonl`)
+and emits the same spans, to show that the trace model is the contract rather than
+a pi-shaped accident. It polls, adapts incrementally, and pushes whole traces to
+`POST /api/runs`, so nothing in the server or the viewer changed to support it:
+
+```bash
+node packages/claude-trace/dist/cli.js list  --root ~/.claude/projects   # what is on disk
+node packages/claude-trace/dist/cli.js show  --root ~/.claude/projects   # newest session
+node packages/claude-trace/dist/cli.js watch --root ~/.claude/projects   # push to :4477
+```
+
+The mapping — what survives, what cannot, and the four readings that were wrong on
+the first pass — is in [`docs/ADAPTER-CLAUDE-CODE.md`](docs/ADAPTER-CLAUDE-CODE.md).
+The short version: request latency is recoverable — an assistant record's
+`parentUuid` reaches the record that triggered the request, which recovers a
+median 7.6s per call over the naive block-to-block width (1.9s–111.6s measured) —
+while streaming time and cost are not, and the harness name is marked `unknown` in
+`source` because the schema's enum is closed.
+
 ## Development
 
 ```bash
-pnpm test        # schema + pi-trace
+pnpm test        # schema + pi-trace + claude-trace
 pnpm typecheck
 pnpm dev         # server on :4477 + viewer on :5173 (proxied)
 ```
@@ -156,6 +178,7 @@ streams a span per node execution, and the viewer updates as it goes.
 ## Roadmap
 
 - [x] trace model + pi adapter with measured durations
+- [x] second-harness adapter (Claude Code) over the same model
 - [x] local server with live span ingest
 - [x] graph / timeline / tree viewer with shared selection
 - [ ] pi extension for live capture with true streaming latency
