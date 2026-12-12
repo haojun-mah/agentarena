@@ -78,7 +78,8 @@ apps/viewer            React + xyflow UI (graph / timeline / tree / detail)
 
 The trace model is the contract. Anything that can emit spans can be visualised,
 which is what makes the arena possible: a loop run emits the same spans a pi
-session does.
+session does, and so can a harness that is not pi at all — it pushes a trace over
+`POST /api/runs` (`docs/TRACE-PROTOCOL.md`, `agentarena emit`).
 
 ### Spans
 
@@ -149,9 +150,12 @@ while streaming time and cost are not, and the harness name is marked `unknown` 
 ## Development
 
 ```bash
-pnpm test        # schema + pi-trace + claude-trace
+pnpm test        # schema + pi-trace + claude-trace + server + viewer
 pnpm typecheck
 pnpm dev         # server on :4477 + viewer on :5173 (proxied)
+
+cargo test --manifest-path agentarena-core/Cargo.toml    # core model
+cargo test --manifest-path agentarena/Cargo.toml         # binary + trace server
 ```
 
 Data lives in `.agentarena/` (gitignored): one JSON file per run plus live SSE
@@ -166,7 +170,7 @@ state.
 | `POST /api/sessions/load` | parse a session file → trace |
 | `GET /api/runs` | list saved runs |
 | `GET /api/runs/:id` | one trace |
-| `POST /api/runs` | save a whole trace |
+| `POST /api/runs` | save a whole trace (how any harness pushes — see `docs/TRACE-PROTOCOL.md`) |
 | `POST /api/runs/live/start` | begin a live run |
 | `POST /api/runs/:id/spans` | append spans (single or array) |
 | `POST /api/runs/live/finish` | persist a live run |

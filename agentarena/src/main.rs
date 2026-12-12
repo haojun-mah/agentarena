@@ -6,6 +6,7 @@
 //! agentarena                 TUI over ~/.pi/agent/sessions (the primary frontend)
 //! agentarena --check         headless parse + turn/step summary, exit 0
 //! agentarena --serve         the HTTP API apps/viewer already speaks, :4477
+//! agentarena emit PAYLOAD    push one trace from any harness into that API
 //! ```
 //!
 //! Both modes sit on `agentarena-core`; neither reads `orchestration.db`. The
@@ -41,18 +42,26 @@ use ratatui::Terminal;
 
 use crate::ui::{human_age, human_ms, App, Focus};
 
+mod emit;
 mod serve;
 mod ui;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `emit` is the one mode that is not about this machine's pi sessions: it is
+    // the client half of the push protocol, for a harness that has spans to
+    // report and no diary to watch. It is dispatched before the global `--help`
+    // so `agentarena emit --help` prints the emitter's usage, not the TUI's.
+    if matches!(args.first().map(String::as_str), Some("emit")) {
+        return emit::run(&args[1..]);
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
         return Ok(());
     }
 
     let root = flag(&args, "--root").map(PathBuf::from).unwrap_or_else(session::default_root);
-
     if args.iter().any(|a| a == "--serve") {
         return run_server(&args, root);
     }
@@ -66,14 +75,17 @@ fn help() {
     println!(
         "agentarena — live agent/instruction tree from pi sessions\n\n\
          usage: agentarena [--root DIR] [--check]\n\
-                agentarena --serve [--port N] [--host ADDR] [--data-dir DIR] [--viewer DIR]\n\n\
+                agentarena --serve [--port N] [--host ADDR] [--data-dir DIR] [--viewer DIR]\n\
+                agentarena emit [PAYLOAD | -] [--url URL] [--id ID] [--dry-run]\n\n\
          --root DIR      sessions root (default $PI_SESSIONS_ROOT or ~/.pi/agent/sessions)\n\
          --check         parse everything once, print a summary, exit 0 (no TUI)\n\
          --serve         run the trace HTTP API on 127.0.0.1:4477 instead of the TUI\n\
          --port N        port for --serve (default 4477)\n\
          --host ADDR     bind address for --serve (default 127.0.0.1)\n\
          --data-dir DIR  where saved runs live (default ./.agentarena)\n\
-         --viewer DIR    serve a built apps/viewer/dist from the same origin\n\n\
+         --viewer DIR    serve a built apps/viewer/dist from the same origin\n\
+         emit            POST one trace-shaped payload to --url, print the run id\n\
+                         (protocol: docs/TRACE-PROTOCOL.md)\n\n\
          keys: ↑↓/jk move · tab switch pane · enter fold · f follow · r rescan · q quit"
     );
 }
@@ -387,7 +399,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentarena_core::session::{Entry, Role, Session, Totals};
+    use agentarena_core::session::{Entry, Role, Session};
     use std::path::PathBuf;
 
     fn entry(id: &str, parent: Option<&str>, role: Role) -> Entry {
