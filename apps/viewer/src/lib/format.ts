@@ -127,17 +127,17 @@ export const KIND_LABEL: Record<SpanKind, string> = {
  * not reliably resolved. Keep in sync with the `--kind-*` vars in styles.css.
  */
 export const KIND_COLOR: Record<SpanKind, string> = {
-  agent: "#7c8cff",
-  llm: "#9d7cff",
-  tool: "#3fbf8f",
-  retrieval: "#4bb8d4",
-  embedding: "#56c2a8",
-  thinking: "#b58a5b",
-  message: "#7f96b8",
-  loop: "#ffb454",
-  node: "#ff8a5b",
-  error: "#ff5c72",
-  custom: "#7f96b8",
+  agent: "var(--kind-agent)",
+  llm: "var(--kind-llm)",
+  tool: "var(--kind-tool)",
+  retrieval: "var(--kind-retrieval)",
+  embedding: "var(--kind-embedding)",
+  thinking: "var(--kind-thinking)",
+  message: "var(--kind-message)",
+  loop: "var(--kind-loop)",
+  node: "var(--kind-node)",
+  error: "var(--kind-error)",
+  custom: "var(--kind-custom)",
 };
 
 export function spanDuration(span: Span): number | null {
