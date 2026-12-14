@@ -15,6 +15,9 @@ export function TopBar({ trace }: { trace: Trace | null }) {
   const [theme, setTheme] = useState(() =>
     document.documentElement.dataset.theme || "light",
   );
+  // The label names where the click takes you, not where you are: a switch that
+  // reads LIGHT while the page is light is a label, not a control.
+  const nextTheme = theme === "dark" ? "light" : "dark";
   const serverOnline = useViewerStore().serverOnline;
 
   function toggleTheme() {
@@ -91,11 +94,11 @@ export function TopBar({ trace }: { trace: Trace | null }) {
 
       <button
         className="theme-toggle"
-        aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+        aria-label={`Switch to ${nextTheme} theme`}
         aria-pressed={theme === "dark"}
         onClick={toggleTheme}
       >
-        {theme === "dark" ? "DARK" : "LIGHT"}
+        {nextTheme.toUpperCase()}
       </button>
     </header>
   );

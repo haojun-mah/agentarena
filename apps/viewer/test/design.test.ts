@@ -284,6 +284,23 @@ describe("the wordmark stands alone", () => {
   });
 });
 
+describe("the theme switch names its destination", () => {
+  it("15. the label reads the target theme, and the state follows the document", () => {
+    const topBar = readFileSync(topBarPath, "utf8");
+    // A switch labelled with the current state is a caption. It must name where the
+    // click goes, which means the rendered text is derived from the flipped value.
+    const button = /<button[\s\S]*?className="theme-toggle"[\s\S]*?<\/button>/.exec(topBar)?.[0] ?? "";
+    expect(button, "no .theme-toggle button in TopBar.tsx").not.toBe("");
+    expect(button, "the toggle label is a hardcoded theme name").toMatch(/\{[^}]*[Nn]ext[^}]*\}/);
+    expect(button, "the toggle label is a literal LIGHT/DARK").not.toMatch(/>\s*(LIGHT|DARK)\s*</);
+    // aria-pressed must describe the current theme, not the label.
+    expect(button, "aria-pressed is missing").toMatch(/aria-pressed=/);
+    // State is seeded from the document so the button never invents a theme.
+    expect(topBar, "the toggle does not read document.dataset.theme").toContain("dataset.theme");
+    expect(topBar, "the toggle listens to the OS").not.toMatch(/prefers-color-scheme|matchMedia/);
+  });
+});
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
