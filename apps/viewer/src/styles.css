@@ -1109,6 +1109,17 @@ button:focus-visible {
   border-radius: 0;
 }
 
+/* React Flow paints the unmasked area of the minimap from its own variable, which
+   defaults to a translucent white. On ink paper that is a bright slab, so the
+   variable is bound to our ground instead of restyled by selector. */
+.react-flow__minimap,
+.react-flow {
+  --xy-minimap-background-color-props: var(--paper-sunk);
+  --xy-minimap-mask-background-color-props: color-mix(in srgb, var(--paper) 78%, transparent);
+  --xy-minimap-node-background-color-props: var(--node-kind, var(--kind-custom));
+}
+
+
 /* --- turns --- */
 .turns-summary {
   position: sticky;
