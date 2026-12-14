@@ -1,10 +1,26 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f7f4ee" />
     <title>Agent Arena — traces</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🕸️</text></svg>" />
+    <!-- Restore the persisted theme before first paint: read localStorage and set
+         the attribute on <html> so the browser paints the correct theme on reload
+         instead of flashing light. Runs before any module script. -->
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage["arena.theme"];
+          if (saved === "dark" || saved === "light") {
+            document.documentElement.setAttribute("data-theme", saved);
+            var meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute("content", saved === "dark" ? "#131109" : "#f7f4ee");
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' fill='%23f7f4ee'/><rect x='11' y='11' width='10' height='10' fill='%23b23a2e'/></svg>" />
   </head>
   <body>
     <div id="root"></div>

@@ -55,6 +55,12 @@ export function layoutTrace(
         x: (laid?.x ?? 0) - NODE_WIDTH / 2,
         y: (laid?.y ?? 0) - NODE_HEIGHT / 2,
       },
+      // dagre already knows every card's size, but React Flow only learns a node's
+      // dimensions by measuring the DOM -- and the minimap draws nothing for a node
+      // it has no dimensions for. Seeding them from the layout constant gives the
+      // minimap dots on first paint instead of an empty frame.
+      initialWidth: NODE_WIDTH,
+      initialHeight: NODE_HEIGHT,
       data: { span, depth: node.depth },
       sourcePosition: direction === "TB" ? Position.Bottom : Position.Right,
       targetPosition: direction === "TB" ? Position.Top : Position.Left,

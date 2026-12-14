@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { Trace } from "@agentarena/schema";
-import { formatDateTime, formatDuration } from "../lib/format.js";
+import { formatDateTime, formatDuration, formatSessionStamp } from "../lib/format.js";
 import {
   openRun,
   openSession,
@@ -24,19 +24,18 @@ export function Sidebar({ trace }: { trace: Trace | null }) {
     <nav className="sidebar">
       <div className="sidebar-section">
         <div className="section-head">
-          <span>Runs</span>
-          <span className="count-chip">{runs.length}</span>
+          <span className="section-index">01</span>
+          <span className="section-title">RUNS</span>
+          <span className="section-count">{runs.length}</span>
         </div>
         <div className="list">
           {loading && runs.length === 0 ? (
-            <div style={{ display: "flex", gap: 8, padding: 10, color: "var(--text-faint)" }}>
+            <div className="list-loading">
               <div className="spinner" /> loading…
             </div>
           ) : null}
           {!loading && runs.length === 0 ? (
-            <div style={{ padding: "8px 10px", color: "var(--text-faint)", fontSize: 11.5, lineHeight: 1.5 }}>
-              No saved runs yet. Live captures and arena runs land here.
-            </div>
+            <div className="list-empty">No saved runs yet. Live captures and arena runs land here.</div>
           ) : null}
           {runs.map((run) => (
             <RunItem key={run.id} run={run} active={trace?.id === run.id} />
@@ -46,27 +45,18 @@ export function Sidebar({ trace }: { trace: Trace | null }) {
 
       <div className="sidebar-section">
         <div className="section-head">
-          <span>Pi sessions</span>
-          <span className="count-chip">{sessions.length}</span>
+          <span className="section-index">02</span>
+          <span className="section-title">PI SESSIONS</span>
+          <span className="section-count">{sessions.length}</span>
         </div>
         <div className="list">
           {sessions.length === 0 ? (
-            <div style={{ padding: "8px 10px", color: "var(--text-faint)", fontSize: 11.5 }}>
-              No session files found under ~/.pi/agent/sessions.
-            </div>
+            <div className="list-empty">No session files found under ~/.pi/agent/sessions.</div>
           ) : null}
           {sessionGroups.map((group) => (
             <div key={group.project} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               <div
-                className="mono"
-                style={{
-                  fontSize: 9.5,
-                  color: "var(--text-faint)",
-                  padding: "6px 9px 2px",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
+                className="group-head"
                 title={group.cwd}
               >
                 {group.cwd}
@@ -103,7 +93,7 @@ function RunItem({ run, active }: { run: RunSummary; active: boolean }) {
         {run.totals.errors > 0 ? (
           <>
             <span>·</span>
-            <span style={{ color: "var(--err)" }}>{run.totals.errors} err</span>
+            <span style={{ color: "var(--kind-error)" }}>{run.totals.errors} err</span>
           </>
         ) : null}
       </span>
@@ -129,9 +119,7 @@ function SessionItem({ file, active }: { file: SessionFileInfo; active: boolean 
 }
 
 function shortSessionLabel(file: SessionFileInfo): string {
-  // Filenames look like `2026-11-28T10-56-02-419Z_01a221cc-3b72-....jsonl`
-  const stamp = file.sessionId.split("_")[0] ?? file.sessionId;
-  return stamp.replace("T", " ").replace(/-(\d\d)-/g, ":$1:").replace(/-(\d\d\d)Z$/, ".$1Z");
+  return formatSessionStamp(file.sessionId);
 }
 
 function formatBytesShort(bytes: number): string {

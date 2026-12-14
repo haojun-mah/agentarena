@@ -127,17 +127,17 @@ export const KIND_LABEL: Record<SpanKind, string> = {
  * not reliably resolved. Keep in sync with the `--kind-*` vars in styles.css.
  */
 export const KIND_COLOR: Record<SpanKind, string> = {
-  agent: "#7c8cff",
-  llm: "#9d7cff",
-  tool: "#3fbf8f",
-  retrieval: "#4bb8d4",
-  embedding: "#56c2a8",
-  thinking: "#b58a5b",
-  message: "#7f96b8",
-  loop: "#ffb454",
-  node: "#ff8a5b",
-  error: "#ff5c72",
-  custom: "#7f96b8",
+  agent: "var(--kind-agent)",
+  llm: "var(--kind-llm)",
+  tool: "var(--kind-tool)",
+  retrieval: "var(--kind-retrieval)",
+  embedding: "var(--kind-embedding)",
+  thinking: "var(--kind-thinking)",
+  message: "var(--kind-message)",
+  loop: "var(--kind-loop)",
+  node: "var(--kind-node)",
+  error: "var(--kind-error)",
+  custom: "var(--kind-custom)",
 };
 
 export function spanDuration(span: Span): number | null {
@@ -169,6 +169,24 @@ export function spanPreview(span: Span): string {
   if (typeof input === "string") return input.slice(0, 120);
   if (input && typeof input === "object") return JSON.stringify(input).slice(0, 120);
   return "";
+}
+
+/**
+ * Turn a pi session filename stamp into the readable time it encodes.
+ *
+ * Files are named `2026-12-03T04-01-31-339Z_<uuid>.jsonl`: an ISO date, then a
+ * time whose colons are dashes so the name is a valid one. Rendering it by
+ * substituting every `-NN-` pair for a colon also rewrote the DATE, so
+ * `2026-12-03` came out `2026:12:03` — a date with the wrong separators, which
+ * reads as a different kind of value entirely. Date and time are separated first
+ * here, and only the time part is rewritten.
+ */
+export function formatSessionStamp(sessionId: string): string {
+  const stamp = sessionId.split("_")[0] ?? sessionId;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/.exec(stamp);
+  if (!match) return stamp;
+  const [, year, month, day, hour, minute, second, ms] = match;
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}.${ms}`;
 }
 
 export function formatValue(value: unknown): string {

@@ -12,3 +12,6 @@ coverage/
 
 # self-improve loop state (local evidence workspace, not part of the product)
 .self-improve/
+
+# orca-delegate run store (local coordination state, not product code)
+.delegate/

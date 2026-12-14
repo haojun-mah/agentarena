@@ -31,6 +31,7 @@ function TraceNodeComponent({ data, selected }: NodeProps<TraceNode>) {
       style={{ ["--node-kind" as string]: kindColor(span.kind) }}
       title={`${KIND_LABEL[span.kind]} · ${span.name}`}
     >
+      <span className="node-bar" />
       <Handle type="target" position={Position.Top} style={{ opacity: 0 }} />
       <div className="node-top">
         <span className="node-kind">{KIND_LABEL[span.kind]}</span>
