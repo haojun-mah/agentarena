@@ -1,6 +1,9 @@
+import { useState } from "react";
 import type { Trace } from "@agentarena/schema";
 import { formatCost, formatDuration, formatTokens } from "../lib/format.js";
 import { setView, useViewerStore, type ViewerState } from "../lib/index.js";
+
+const THEME_STORAGE = "arena.theme";
 
 /**
  * Top bar: identity of the open trace, its headline numbers, and the view switch.
@@ -9,12 +12,27 @@ import { setView, useViewerStore, type ViewerState } from "../lib/index.js";
  */
 export function TopBar({ trace }: { trace: Trace | null }) {
   const view = useViewerStore().view;
+  const [theme, setTheme] = useState(() =>
+    document.documentElement.dataset.theme || "light",
+  );
   const serverOnline = useViewerStore().serverOnline;
+
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    try {
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem(THEME_STORAGE, next);
+    } catch {
+      // Private mode or storage disabled: the attribute still flips, we just
+      // cannot persist it. The button and document already reflect the new theme.
+    }
+    setTheme(next);
+  }
 
   return (
     <header className="topbar">
       <div className="brand">
-        <div className="brand-mark" />
+        <span className="brand-mark" />
         <span>agentarena</span>
       </div>
 
@@ -36,7 +54,7 @@ export function TopBar({ trace }: { trace: Trace | null }) {
           <span className="pill">{trace.source.harness}</span>
         </>
       ) : (
-        <span className="trace-title" style={{ color: "var(--text-faint)" }}>
+        <span className="trace-title" style={{ color: "var(--ink-faint)" }}>
           no trace open
         </span>
       )}
@@ -71,6 +89,15 @@ export function TopBar({ trace }: { trace: Trace | null }) {
           </button>
         ))}
       </div>
+
+      <button
+        className="theme-toggle"
+        aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+        aria-pressed={theme === "dark"}
+        onClick={toggleTheme}
+      >
+        {theme === "dark" ? "DARK" : "LIGHT"}
+      </button>
     </header>
   );
 }
@@ -78,8 +105,8 @@ export function TopBar({ trace }: { trace: Trace | null }) {
 function Stat({ label, value, tone }: { label: string; value: string; tone?: "err" }) {
   return (
     <span className="stat">
-      <span style={{ color: "var(--text-faint)" }}>{label}</span>
-      <b style={tone === "err" ? { color: "var(--err)" } : undefined}>{value}</b>
+      <span className="stat-value" style={{ color: tone === "err" ? "var(--err)" : undefined }}>{value}</span>
+      <span className="stat-label">{label}</span>
     </span>
   );
 }
