@@ -614,6 +614,10 @@ button:focus-visible {
   flex: none;
   background: var(--paper-sunk);
   border-bottom: 1px solid var(--rule);
+  /* Matches the 2px transparent left border on every .timeline-row: without it the
+     axis track sits 2px left of the tracks below, so a tick never lines up with the
+     bar it labels. */
+  border-left: 2px solid transparent;
   margin-bottom: 4px;
 }
 
@@ -630,6 +634,17 @@ button:focus-visible {
   top: 4px;
   transform: translateX(-50%);
   white-space: nowrap;
+}
+
+/* The end ticks are centred on the track's edges, so half of the label falls
+   outside it: `0ms` lost its first character and the last tick ran past the
+   panel. The ends anchor to their own edge instead of their centre. */
+.timeline-tick:first-child {
+  transform: translateX(0);
+}
+
+.timeline-tick:last-child {
+  transform: translateX(-100%);
 }
 
 .timeline-gridline {

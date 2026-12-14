@@ -262,6 +262,11 @@ offending text, so a red test reads as a design violation rather than a mystery.
     no `brand-mark` (and no `svg`, `img`, or `::before` glyph in the `.brand`), and
     `styles.css` contains no `.brand-mark` rule. The wordmark stands alone.
 
+15. The theme switch names its **destination**, not its current state: the button's label
+    is derived from the flipped value (`DARK` while light is active) and must not be a
+    hardcoded `LIGHT`/`DARK`; `aria-pressed` still reports the current theme, and the
+    control never listens to `prefers-color-scheme`.
+
 If a gate cannot pass because another unit left something behind, the gate stays and the
 unit reports `Status: ISSUES` with the anchor. Deleting a gate to make CI green is a
 contract violation, not a fix.
