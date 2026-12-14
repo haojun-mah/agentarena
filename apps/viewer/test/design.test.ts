@@ -173,6 +173,31 @@ describe("both themes, not just one", () => {
     ).toEqual({ onlyLight: [], onlyDark: [] });
   });
 
+  it("8b. the theme blocks define exactly the tokens the contract documents", () => {
+    /**
+     * Gate 8 as first written compared the two theme blocks to each other, which
+     * cannot notice a token deleted from BOTH — the sets still match, and the value
+     * it used to hold silently falls back to an inherited one. The documented token
+     * list in docs/design-bones.md §2.1–§2.2 is the authority, so compare against it
+     * in both directions: nothing defined that the contract does not document, and
+     * nothing documented that the sheet does not define.
+     */
+    const doc = readFileSync(join(viewerDir, "../../docs/design-bones.md"), "utf8");
+    const section = doc.slice(doc.indexOf("### 2.1 Grounds and ink"), doc.indexOf("### 2.3"));
+    const documented = new Set([...section.matchAll(/\|\s*`(--[a-z0-9-]+)`\s*\|/g)].map((m) => m[1]!));
+    expect(documented.size, "no tokens found in docs/design-bones.md §2.1-2.2").toBeGreaterThan(15);
+
+    const lightBlock = blockAfter(styles, ':root, html[data-theme="light"]')!;
+    const defined = new Set(tokensIn(lightBlock));
+    const missing = [...documented].filter((t) => !defined.has(t));
+    const undocumented = [...defined].filter((t) => !documented.has(t));
+    expect(
+      { missing, undocumented },
+      `the sheet and the contract disagree: undocumented=${undocumented.join(", ") || "none"}, ` +
+        `missing=${missing.join(", ") || "none"}`,
+    ).toEqual({ missing: [], undocumented: [] });
+  });
+
   it("9. both color-scheme values are declared", () => {
     expect(styles, "color-scheme: light missing").toMatch(/color-scheme:\s*light/);
     expect(styles, "color-scheme: dark missing").toMatch(/color-scheme:\s*dark/);
@@ -238,6 +263,111 @@ describe("type and motion", () => {
   });
 });
 
+/**
+ * The raw value of every `className=` / `className:` occurrence, up to its matching
+ * close, so all three forms a class reaches the DOM in this tree are visible:
+ *
+ *   className="a b"                      a plain string
+ *   className={`a${x ? " b" : ""}`}      a template with conditional chunks
+ *   className={cond ? "a" : "b"}         a plain-string ternary (TopBar.tsx:87)
+ *   className: cond ? "a" : undefined    a node prop object (GraphView.tsx:147)
+ *
+ * The first version of gate 13 handled only the first two, so a class introduced in
+ * either of the others shipped unstyled with the suite green. Both are covered now,
+ * and a class a helper returns (TraceNode.tsx `statusClass`) is resolved by reading
+ * that helper's body -- see `helperClassTokens`.
+ *
+ * This is a scan, not a parser, on purpose: `typescript` is a dependency, but
+ * `ts.createSourceFile` costs ~40s for this tree under vitest, which is far too slow
+ * for a gate that should run on every save.
+ */
+function classNameValues(source: string): string[] {
+  const out: string[] = [];
+  for (const match of source.matchAll(/className\s*[=:]\s*/g)) {
+    const start = (match.index ?? 0) + match[0].length;
+    const first = source[start];
+    if (first === '"' || first === "'") {
+      const end = source.indexOf(first, start + 1);
+      out.push(source.slice(start + 1, end));
+      continue;
+    }
+    // Brace-balanced for a JSX attribute; newline/comma-terminated for an object
+    // property. The opening brace is consumed as the initial depth, not re-counted --
+    // counting it twice made the scan run past the attribute and swallow whole JSX
+    // subtrees, which is how prose like "nowrap" first appeared as a class name.
+    const braced = first === "{";
+    let depth = braced ? 1 : 0;
+    let end = braced ? start + 1 : start;
+    for (; end < source.length; end++) {
+      const ch = source[end];
+      if (ch === "{" || ch === "(" || ch === "[") depth++;
+      else if (ch === "}" || ch === ")" || ch === "]") {
+        depth--;
+        if (depth === 0) break;
+      } else if (!braced && (ch === "\n" || ch === ",")) break;
+    }
+    out.push(source.slice(start, end));
+  }
+  return out;
+}
+
+/**
+ * Class-shaped literals inside a className value.
+ *
+ * Only quoted/template literals count, so the prose in a JSX text node can never be
+ * mistaken for a class. A condition inside `${...}` is not class text, but its arms
+ * are, so every nested literal is read.
+ */
+function classLiterals(value: string): string[] {
+  const out: string[] = [];
+  for (const match of value.matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`]*)`/g)) {
+    const literal = match[1] ?? match[2] ?? match[3] ?? "";
+    for (const part of literal.split(/\$\{[^}]*\}/)) {
+      if (part.trim()) out.push(part);
+    }
+    // The expressions inside a template are visited separately so a ternary arm in
+    // `${x ? " open" : ""}` is counted.
+    for (const expr of literal.matchAll(/\$\{([^}]*)\}/g)) out.push(...classLiterals(expr[1] ?? ""));
+  }
+  return out;
+}
+
+/** Names of helpers called as a bare expression inside a className template. */
+function interpolatedHelpers(value: string): string[] {
+  const out: string[] = [];
+  for (const expr of value.matchAll(/\$\{([^}]*)\}/g)) {
+    const bare = /^([A-Za-z_$][\w$]*)\s*\((?:[^()]|\([^()]*\))*\)$/.exec((expr[1] ?? "").trim());
+    if (bare) out.push(bare[1]);
+  }
+  return out;
+}
+
+/** The class literals a named helper can return, read from its body across src/. */
+function helperClassTokens(name: string): string[] {
+  for (const file of sourceFiles()) {
+    if (!file.endsWith(".ts") && !file.endsWith(".tsx")) continue;
+    const source = readFileSync(file, "utf8");
+    const pattern = new RegExp(
+      // The optional `: ReturnType` matters: `formatDuration` is declared
+      // `function formatDuration(ts: number): string {`, and a pattern expecting the
+      // brace straight after the parameter list reports it as missing.
+      `(?:function\\s+${name}\\s*\\([^)]*\\)\\s*(?::[^{;=]*)?\\{|` +
+        `(?:const|let)\\s+${name}\\s*=\\s*\\([^)]*\\)\\s*(?::[^=]*)?=>\\s*\\{)`,
+    );
+    const found = pattern.exec(source);
+    if (!found) continue;
+    let depth = 0;
+    for (let i = found.index + found[0].length - 1; i < source.length; i++) {
+      if (source[i] === "{") depth++;
+      else if (source[i] === "}") {
+        depth--;
+        if (depth === 0) return classLiterals(source.slice(found.index, i + 1));
+      }
+    }
+  }
+  return [];
+}
+
 describe("coverage", () => {
   /**
    * Library classes are not ours to style. Everything else emitted by our own
@@ -249,15 +379,18 @@ describe("coverage", () => {
 
   it("13. every class our components emit is styled in styles.css", () => {
     const emitted = new Set<string>();
+    const add = (literal: string) => {
+      for (const token of literal.split(/\s+/)) {
+        if (token && /^[a-z][a-z0-9-]*$/.test(token)) emitted.add(token);
+      }
+    };
     for (const file of sourceFiles()) {
       if (!file.endsWith(".tsx")) continue;
-      const source = readFileSync(file, "utf8");
-      // className="a b" and the literal segments of className={`a${x ? " b" : ""}`}
-      for (const match of source.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)) {
-        const raw = match[1] ?? match[2] ?? "";
-        // Drop ${...} expressions, then split what remains.
-        for (const token of raw.replace(/\$\{[^}]*\}/g, " ").split(/[\s"`]+/)) {
-          if (token && /^[a-z][a-z0-9-]*$/.test(token)) emitted.add(token);
+      for (const value of classNameValues(readFileSync(file, "utf8"))) {
+        for (const literal of classLiterals(value)) add(literal);
+        // A class a helper returns is invisible at the call site; read the helper.
+        for (const helper of interpolatedHelpers(value)) {
+          for (const literal of helperClassTokens(helper)) add(literal);
         }
       }
     }
@@ -270,6 +403,72 @@ describe("coverage", () => {
       unstyled,
       `classes emitted by components with no rule in styles.css: ${unstyled.join(", ")}`,
     ).toEqual([]);
+  });
+});
+
+describe("regression pins for fixes that shipped without a test", () => {
+  /**
+   * Each of these fixed a visible defect that every test stayed green through, so
+   * each was verified only by a screenshot -- and a screenshot cannot fail. They are
+   * pinned here at the level the bug lived: the rule that had the wrong value.
+   */
+
+  it("16. the tree kind column is wide enough for RETRIEVAL", () => {
+    // At 62px this ellipsised to "RETRIEVA...", which reads as a different word and
+    // made a retrieval span look like something else entirely.
+    const rule = /\.tree-kind\s*\{[^}]*\}/.exec(styles)?.[0] ?? "";
+    expect(rule, "no .tree-kind rule in styles.css").not.toBe("");
+    const width = /width:\s*(\d+)px/.exec(rule);
+    expect(width, ".tree-kind has no pixel width, so the kind column can truncate").not.toBeNull();
+    expect(
+      Number(width?.[1]),
+      ".tree-kind is narrower than 86px, which ellipsises RETRIEVAL to RETRIEVA...",
+    ).toBeGreaterThanOrEqual(86);
+  });
+
+  it("17. the minimap mask follows the ground in both themes", () => {
+    // The mask is the area outside the viewport window; React Flow defaults it to a
+    // translucent white, which became a bright slab over the dark ground. Mixing it
+    // from --paper then washed the node dots out in dark. It must derive from
+    // --paper-sunk, the token that tracks both grounds.
+    const mask = /--xy-minimap-mask-background-color-props:\s*([^;]+);/.exec(styles)?.[1] ?? "";
+    expect(mask, "the minimap mask is not bound to a theme token").not.toBe("");
+    expect(mask, `the minimap mask is built from \`${mask.trim()}\`, not --paper-sunk`).toContain(
+      "var(--paper-sunk)",
+    );
+    expect(mask, "the minimap mask is fully opaque, so it hides the node dots").toMatch(/\d+%/);
+    // The map's own ground must be bound too, or the map floats on library grey.
+    expect(styles, "the minimap background is not bound to a token").toMatch(
+      /--xy-minimap-background-color-props:\s*var\(--paper-sunk\)/,
+    );
+  });
+
+  it("18. the timeline axis is in register with the rows it labels", () => {
+    // The rows carry a 2px transparent left border for the selection mark; the axis
+    // did not, so every tick sat 2px left of its bar. Measured before the fix:
+    // axis track x=488, row track x=490.
+    const axis = /\.timeline-axis\s*\{[^}]*\}/.exec(styles)?.[0] ?? "";
+    expect(axis, "no .timeline-axis rule").not.toBe("");
+    expect(
+      axis,
+      "the axis has no left border, so it is 2px out of register with the rows",
+    ).toMatch(/border-left:\s*2px\s+solid\s+transparent/);
+
+    const rows = /\.timeline-row\s*\{[^}]*\}/.exec(styles)?.[0] ?? "";
+    expect(rows, "the rows' 2px left border changed; the axis offset must move with it").toMatch(
+      /border-left:\s*2px\s+solid\s+transparent/,
+    );
+  });
+
+  it("19. the end ticks anchor to the track edge instead of their centre", () => {
+    // Centred on the track edge, `0ms` lost its first character and the last label
+    // ran past the panel.
+    expect(styles, "the first tick is not anchored left").toMatch(
+      /\.timeline-tick:first-child\s*\{[^}]*transform:\s*translateX\(0\)/,
+    );
+    expect(styles, "the last tick is not anchored right").toMatch(
+      /\.timeline-tick:last-child\s*\{[^}]*transform:\s*translateX\(-100%\)/,
+    );
   });
 });
 

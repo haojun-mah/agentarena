@@ -251,9 +251,12 @@ offending text, so a red test reads as a design violation rather than a mystery.
 
 **Coverage**
 
-13. Every class name emitted by `apps/viewer/src/**/*.tsx` (from `className="…"` and the
-    literal parts of template literals) appears at least once in `styles.css` as
-    `.name`. Exceptions must be listed inline in the test with a one-line reason
+13. Every class name emitted by `apps/viewer/src/**/*.tsx` appears at least once in
+    `styles.css` as `.name`. "Emitted" means all four forms the tree uses: a plain
+    string, the literal parts of a template literal, a plain-string ternary arm, and a
+    value supplied through a `className:` property on a node object. A class a helper
+    function returns (e.g. `statusClass`) is resolved by reading the helper's body.
+    Exceptions must be listed inline in the test with a one-line reason
     (`react-flow__*` library classes are the expected set); a silent skip is a bug.
 
 **No mark beside the name**
@@ -266,6 +269,27 @@ offending text, so a red test reads as a design violation rather than a mystery.
     is derived from the flipped value (`DARK` while light is active) and must not be a
     hardcoded `LIGHT`/`DARK`; `aria-pressed` still reports the current theme, and the
     control never listens to `prefers-color-scheme`.
+
+**Fixes that must not regress**
+
+These four fixed visible defects that the suite did not notice at the time, so each is
+pinned at the level the bug lived rather than only in a screenshot.
+
+16. `.tree-kind` has a pixel width of at least 86px — the width at which `RETRIEVAL`
+    stops ellipsising to `RETRIEVA…`.
+17. The minimap mask derives from `--paper-sunk` with partial opacity, and the map's own
+    ground is bound to it too. A mask mixed from `--paper` is correct in light and a
+    white wash over the dark ground; the library default is white in both.
+18. `.timeline-axis` carries the same `2px solid transparent` left border as
+    `.timeline-row`. Without it the axis track sits 2px left of the tracks below and no
+    tick lines up with the bar it labels.
+19. `.timeline-tick:first-child` anchors to `translateX(0)` and `:last-child` to
+    `translateX(-100%)`. Centred on the track edges, the first label loses its first
+    character and the last runs past the panel.
+20. Every node returned by `layoutTrace` carries `initialWidth`/`initialHeight`.
+    React Flow draws no mini node for a node it has not measured, and it only measures
+    by observing the DOM, so without this seed the minimap is an empty frame on first
+    paint.
 
 If a gate cannot pass because another unit left something behind, the gate stays and the
 unit reports `Status: ISSUES` with the anchor. Deleting a gate to make CI green is a
