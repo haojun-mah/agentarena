@@ -236,7 +236,11 @@ offending text, so a red test reads as a design violation rather than a mystery.
 
 8. `styles.css` defines every token in §2.1 and §2.2 in a `:root`/`[data-theme="light"]`
    block **and** in a `[data-theme="dark"]` block — the two token name sets are identical,
-   so no token can be theme-specific by accident.
+   so no token can be theme-specific by accident. The same blocks are also checked
+   against this document's own token tables in both directions (gate 8b): a token added
+   to the sheet but not documented, or documented but not defined, fails. Comparing the
+   themes only to each other cannot notice a token deleted from both, since the sets
+   still match.
 9. `styles.css` contains `color-scheme: light` and `color-scheme: dark`.
 10. `index.html` sets `data-theme` on `<html>`, and the resolved theme is persisted
     (the string `arena.theme` appears in the source).
@@ -254,10 +258,14 @@ offending text, so a red test reads as a design violation rather than a mystery.
 **Coverage**
 
 13. Every class name emitted by `apps/viewer/src/**/*.tsx` appears at least once in
-    `styles.css` as `.name`. "Emitted" means all four forms the tree uses: a plain
-    string, the literal parts of a template literal, a plain-string ternary arm, and a
-    value supplied through a `className:` property on a node object. A class a helper
-    function returns (e.g. `statusClass`) is resolved by reading the helper's body.
+    `styles.css` as `.name`. "Emitted" means every form this tree uses: a plain string,
+    the literal parts of a template literal, a plain-string ternary arm, and a value
+    supplied through a `className:` property on a node object. A class a helper function
+    returns (e.g. `statusClass`) is resolved by reading the helper's body. A literal that
+    is a comparison operand rather than class text (`{mode === "fancy" ? …}`) is not
+    counted. A className with no literal at all (`className={cls}`, `className={map[k]}`)
+    is unreadable by any scan, so it fails the gate instead of passing silently; none
+    exists today, and making the classes literal on the call site is the fix.
     Exceptions must be listed inline in the test with a one-line reason
     (`react-flow__*` library classes are the expected set); a silent skip is a bug.
 

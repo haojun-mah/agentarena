@@ -284,7 +284,7 @@ describe("type and motion", () => {
 
 /**
  * The raw value of every `className=` / `className:` occurrence, up to its matching
- * close, so all three forms a class reaches the DOM in this tree are visible:
+ * close, so every form this tree uses to put a class on a node is visible:
  *
  *   className="a b"                      a plain string
  *   className={`a${x ? " b" : ""}`}      a template with conditional chunks
@@ -295,6 +295,14 @@ describe("type and motion", () => {
  * either of the others shipped unstyled with the suite green. Both are covered now,
  * and a class a helper returns (TraceNode.tsx `statusClass`) is resolved by reading
  * that helper's body -- see `helperClassTokens`.
+ *
+ * What this scan cannot see, and does not pretend to: a className whose value is a
+ * bare identifier or an index expression with no literal at the call site --
+ * `className={cls}`, `className={map[k]}`, `className={styles.foo}`. There is no text
+ * to read, so no scan can find the classes. Rather than leave that as a silent hole,
+ * gate 13 fails on such a site and asks for the classes to be made visible; see
+ * `opaqueClassSites`. Refactoring TopBar.tsx:110's ternary into a lookup table is
+ * exactly the change that would trip it, which is the point.
  *
  * This is a scan, not a parser, on purpose: `typescript` is a dependency, but
  * `ts.createSourceFile` costs ~40s for this tree under vitest, which is far too slow
@@ -325,7 +333,10 @@ function classNameValues(source: string): string[] {
         if (depth === 0) break;
       } else if (!braced && (ch === "\n" || ch === ",")) break;
     }
-    out.push(source.slice(start, end));
+    // `end + 1` so a braced value keeps its closing brace. Slicing to `end` alone left
+    // it off, which made a `value.endsWith("}")` test downstream always false -- the
+    // guard in `opaqueClassSites` did nothing at all until this was fixed.
+    out.push(source.slice(start, braced ? end + 1 : end));
   }
   return out;
 }
@@ -337,9 +348,61 @@ function classNameValues(source: string): string[] {
  * mistaken for a class. A condition inside `${...}` is not class text, but its arms
  * are, so every nested literal is read.
  */
+/**
+ * A className value with its conditions removed, leaving only what can become text.
+ *
+ * `` className={mode === "fancy" ? "panel" : "plain"} `` put `fancy` into the emitted
+ * set: the scan read every literal in the attribute, and a comparison operand is a
+ * literal too. That fails red rather than green, so it was never a hole in the
+ * guarantee -- but a gate that reports a class the UI never has sends the reader
+ * hunting for a stylesheet rule they do not need.
+ *
+ * A ternary's condition is not class text and cannot be, so everything before the
+ * first depth-0 `?` is dropped; both branches are kept.
+ */
+function classText(value: string): string {
+  // Unwrap the JSX attribute's braces first. Leaving them on put the ternary's `?` at
+  // depth 1, where a depth-0 scan never reaches it -- so `fancy` from
+  // `{mode === "fancy" ? ...}` was still reported as a class until this line existed.
+  let inner = value;
+  if (inner.startsWith("{") && inner.endsWith("}")) inner = inner.slice(1, -1);
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    else if (ch === "?" && depth === 0) return inner.slice(i + 1);
+  }
+  return inner;
+}
+
+/**
+ * ClassName values that contain no string literal at all, so their classes are not
+ * reachable by any scan: `className={cls}`, `className={map[k]}`, `className={styles.x}`.
+ *
+ * No such site exists today. The gate fails if one appears, because the alternative is
+ * a class that ships unstyled with the suite green -- the exact failure this gate was
+ * built to prevent -- and a comment in an exceptions list is not a substitute for
+ * noticing. If a future refactor genuinely needs the form, add the classes it can
+ * produce to the emitted set by hand and delete the site from this list.
+ */
+function opaqueClassSites(source: string): string[] {
+  const out: string[] = [];
+  for (const value of classNameValues(source)) {
+    const wrapped = value.startsWith("{") && value.endsWith("}");
+    if (!wrapped) continue;
+    const inner = value.slice(1, -1).trim();
+    if (!inner || /["'`]/.test(inner)) continue;
+    // Only a value that is nothing but a name or an index into one is opaque; anything
+    // with an operator or a call has text the scan can read (or a helper to resolve).
+    if (/^[A-Za-z_$][\w$.]*(?:\[[^\]]*\])?$/.test(inner)) out.push(inner);
+  }
+  return out;
+}
+
 function classLiterals(value: string): string[] {
   const out: string[] = [];
-  for (const match of value.matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`]*)`/g)) {
+  for (const match of classText(value).matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`]*)`/g)) {
     const literal = match[1] ?? match[2] ?? match[3] ?? "";
     for (const part of literal.split(/\$\{[^}]*\}/)) {
       if (part.trim()) out.push(part);
@@ -405,7 +468,17 @@ describe("coverage", () => {
     };
     for (const file of sourceFiles()) {
       if (!file.endsWith(".tsx")) continue;
-      for (const value of classNameValues(readFileSync(file, "utf8"))) {
+      const source = readFileSync(file, "utf8");
+      const opaque = opaqueClassSites(source);
+      expect(
+        opaque,
+        `${relative(viewerDir, file)}: className is set from ${opaque
+          .map((v) => `\`${v}\``)
+          .join(", ")}, which contains no literal a scan can read, so the classes it ` +
+          `applies are invisible to gate 13. Make the classes literal at the call site, ` +
+          `or add them to the emitted set by hand.`,
+      ).toEqual([]);
+      for (const value of classNameValues(source)) {
         for (const literal of classLiterals(value)) add(literal);
         // A class a helper returns is invisible at the call site; read the helper.
         for (const helper of interpolatedHelpers(value)) {
