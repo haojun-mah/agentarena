@@ -150,9 +150,7 @@ export function TimelineView({ trace }: { trace: Trace }) {
                     ["--node-kind" as string]: KIND_COLOR[s.kind],
                   }}
                 >
-                  <span style={{ color: KIND_COLOR[s.kind], fontSize: 9, fontFamily: "var(--mono)" }}>
-                    {KIND_LABEL[s.kind]}
-                  </span>
+                  <span className="timeline-kind">{KIND_LABEL[s.kind]}</span>
                   <span className="timeline-label-text">{s.name}</span>
                 </div>
                 <div className="timeline-track">
@@ -168,19 +166,7 @@ export function TimelineView({ trace }: { trace: Trace }) {
                       background: KIND_COLOR[s.kind],
                     }}
                   >
-                    <span
-                      style={{
-                        position: "absolute",
-                        left: 5,
-                        top: -1,
-                        fontSize: 9.5,
-                        fontFamily: "var(--mono)",
-                        color: "#0b0d10",
-                        fontWeight: 600,
-                        whiteSpace: "nowrap",
-                        pointerEvents: "none",
-                      }}
-                    >
+                    <span className="timeline-bar-inner">
                       {width > 6 ? formatDuration(open ? null : end - s.start) : ""}
                     </span>
                   </div>

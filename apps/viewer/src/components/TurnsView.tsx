@@ -73,20 +73,26 @@ export function TurnsView({ trace }: { trace: Trace }) {
     <div className="tree">
       <div className="turns-summary">
         <span className="turns-stat">
-          <b>{totals.turns}</b> {totals.turns === 1 ? "turn" : "turns"}
+          <span className="turns-stat-value">{totals.turns}</span>
+          <span className="turns-stat-label">{totals.turns === 1 ? "turn" : "turns"}</span>
         </span>
         <span className="turns-stat">
-          <b>{totals.steps}</b> {totals.steps === 1 ? "step" : "steps"}
+          <span className="turns-stat-value">{totals.steps}</span>
+          <span className="turns-stat-label">{totals.steps === 1 ? "step" : "steps"}</span>
         </span>
         <span className="turns-stat">
-          <b>{totals.tools}</b> {totals.tools === 1 ? "tool" : "tools"}
-          {totals.parallelTools > 0 ? ` (${totals.parallelTools} in parallel)` : ""}
+          <span className="turns-stat-value">{totals.tools}</span>
+          <span className="turns-stat-label">
+            {totals.tools === 1 ? "tool" : "tools"}
+            {totals.parallelTools > 0 ? ` (${totals.parallelTools} in parallel)` : ""}
+          </span>
         </span>
         <span className="turns-stat">
-          <b>{formatDuration(totals.stepMs)}</b> in steps
+          <span className="turns-stat-value">{formatDuration(totals.stepMs)}</span>
+          <span className="turns-stat-label">in steps</span>
         </span>
         {chain > 8 ? (
-          <span className="turns-note">parentId chain {chain} deep</span>
+          <span className="turns-note" style={{ textAlign: "right" }}>parentId chain {chain} deep</span>
         ) : null}
       </div>
       {groups.map(({ turn, rows: children }) => (
@@ -152,7 +158,7 @@ export function TurnsView({ trace }: { trace: Trace }) {
                     {row.label}
                   </span>
                   {row.parallel ? <span className="tree-meta">‖</span> : null}
-                  {!row.ok ? <span className="tree-meta" style={{ color: "var(--err)" }}>err</span> : null}
+                  {!row.ok ? <span className="tree-tag">err</span> : null}
                   {row.kind === "step" && row.children > 0 ? (
                     <span className="tree-meta">{row.children} tools</span>
                   ) : null}
