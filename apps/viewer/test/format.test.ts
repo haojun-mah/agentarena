@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatBytes,
+  formatSessionStamp,
   formatDuration,
   formatOffset,
   formatTokens,
@@ -167,5 +168,21 @@ describe("spanPreview", () => {
 
   it("returns an empty string rather than throwing on a bare span", () => {
     expect(spanPreview({ attributes: {} } as never)).toBe("");
+  });
+});
+
+describe("formatSessionStamp", () => {
+  it("keeps the date's separators and only rewrites the time", () => {
+    // The bug this replaces rewrote every `-NN-` pair, so the date came out
+    // `2026:12:03` -- correct digits, wrong grammar, and a value a reader parses
+    // as something other than a date.
+    expect(formatSessionStamp("2026-12-03T04-01-31-339Z_01a23a10.jsonl")).toBe(
+      "2026-12-03 04:01:31.339",
+    );
+    expect(formatSessionStamp("2026-12-03T04-01-31-339Z_01a23a10")).not.toContain("2026:12");
+  });
+
+  it("returns an unrecognised stamp unchanged rather than mangling it", () => {
+    expect(formatSessionStamp("not-a-stamp_uuid")).toBe("not-a-stamp");
   });
 });

@@ -171,6 +171,24 @@ export function spanPreview(span: Span): string {
   return "";
 }
 
+/**
+ * Turn a pi session filename stamp into the readable time it encodes.
+ *
+ * Files are named `2026-12-03T04-01-31-339Z_<uuid>.jsonl`: an ISO date, then a
+ * time whose colons are dashes so the name is a valid one. Rendering it by
+ * substituting every `-NN-` pair for a colon also rewrote the DATE, so
+ * `2026-12-03` came out `2026:12:03` — a date with the wrong separators, which
+ * reads as a different kind of value entirely. Date and time are separated first
+ * here, and only the time part is rewritten.
+ */
+export function formatSessionStamp(sessionId: string): string {
+  const stamp = sessionId.split("_")[0] ?? sessionId;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/.exec(stamp);
+  if (!match) return stamp;
+  const [, year, month, day, hour, minute, second, ms] = match;
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}.${ms}`;
+}
+
 export function formatValue(value: unknown): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";

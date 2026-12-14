@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { Trace } from "@agentarena/schema";
-import { formatDateTime, formatDuration } from "../lib/format.js";
+import { formatDateTime, formatDuration, formatSessionStamp } from "../lib/format.js";
 import {
   openRun,
   openSession,
@@ -119,9 +119,7 @@ function SessionItem({ file, active }: { file: SessionFileInfo; active: boolean 
 }
 
 function shortSessionLabel(file: SessionFileInfo): string {
-  // Filenames look like `2026-11-28T10-56-02-419Z_01a221cc-3b72-....jsonl`
-  const stamp = file.sessionId.split("_")[0] ?? file.sessionId;
-  return stamp.replace("T", " ").replace(/-(\d\d)-/g, ":$1:").replace(/-(\d\d\d)Z$/, ".$1Z");
+  return formatSessionStamp(file.sessionId);
 }
 
 function formatBytesShort(bytes: number): string {
