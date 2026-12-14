@@ -38,7 +38,7 @@ export function App() {
       <TopBar trace={trace} />
       {error ? (
         <div className="banner error">
-          <span>⚠</span>
+          <span>!</span>
           <span>{error}</span>
         </div>
       ) : null}
@@ -63,7 +63,7 @@ export function App() {
                 </>
               ) : (
                 <>
-                  <div className="empty-mark">🕸️</div>
+                  <div className="empty-mark">—</div>
                   <div className="empty-title">No trace open</div>
                   <div className="empty-hint">
                     Pick a run or a pi session from the left. If both lists are empty, start the server
