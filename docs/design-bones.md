@@ -247,7 +247,9 @@ offending text, so a red test reads as a design violation rather than a mystery.
     no `fonts.googleapis.com` or `fonts.gstatic.com`; every referenced file exists under
     `apps/viewer/public/fonts/`.
 12. A `@media (prefers-reduced-motion: reduce)` block setting both `animation: none` and
-    `transition: none`.
+    `transition: none`, including a `* { … }` rule so no animated selector is missed --
+    and no `animation`/`transition` declaration with `!important` outside those blocks,
+    since `*` has zero specificity and would lose to it.
 
 **Coverage**
 
