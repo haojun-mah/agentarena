@@ -260,6 +260,25 @@ describe("type and motion", () => {
       all,
       "reduced motion is only applied to individual selectors; add a `* { animation: none; transition: none }` block so nothing is missed",
     ).toMatch(/\*\s*\{[^}]*animation:\s*none/);
+
+    /**
+     * A `!important` animation outside these blocks defeats the override entirely.
+     *
+     * `*` has zero specificity and a media query adds none, so
+     * `.pill { animation: spin !important }` in the ordinary sheet wins over
+     * `* { animation: none !important }` inside the reduced-motion block. That rule
+     * was added to this sheet as a probe and this gate passed -- twenty green tests
+     * while reduced motion was violated. The universal override is only as strong as
+     * the strongest thing it has to beat, so nothing outside these blocks may claim
+     * animation or transition with `!important`.
+     */
+    const outside = styles.replace(/@media \(prefers-reduced-motion: reduce\)[\s\S]*?\n\}/g, "");
+    expect(
+      outside,
+      "an `animation` or `transition` declaration outside the reduced-motion blocks uses " +
+        "`!important`, which outranks the `*` override and silently keeps motion running " +
+        "for readers who asked for less",
+    ).not.toMatch(/(?:^|[;{])\s*(?:animation|transition)[^;{}]*!important/g);
   });
 });
 
