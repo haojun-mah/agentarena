@@ -160,8 +160,8 @@ offline.
 
 - **Masthead** (was `.topbar`): 44px. Paper ground, no fill difference from the page.
   A 1px `--rule-strong` rule underneath, plus a 3px `--ink` top edge on the whole app.
-  Brand: 15px serif all-small-caps `agentarena`, preceded by a 9px `--accent` square
-  (not a circle).
+  Brand: 15px serif all-small-caps `agentarena`, wordmark only. No icon, glyph, dot or
+  square precedes it — the name alone is the mark.
 - **Rail** (was `.sidebar`): 248px, `--paper-sunk`, right edge 1px `--rule`.
 - **Canvas**: `--paper-sunk`. Its top strip holds the view switch, then a 1px `--rule`.
 - **Detail**: 400px, `--paper`, left edge 1px `--rule`.
@@ -255,6 +255,12 @@ offending text, so a red test reads as a design violation rather than a mystery.
     literal parts of template literals) appears at least once in `styles.css` as
     `.name`. Exceptions must be listed inline in the test with a one-line reason
     (`react-flow__*` library classes are the expected set); a silent skip is a bug.
+
+**No mark beside the name**
+
+14. The masthead contains no icon element: `apps/viewer/src/components/TopBar.tsx` emits
+    no `brand-mark` (and no `svg`, `img`, or `::before` glyph in the `.brand`), and
+    `styles.css` contains no `.brand-mark` rule. The wordmark stands alone.
 
 If a gate cannot pass because another unit left something behind, the gate stays and the
 unit reports `Status: ISSUES` with the anchor. Deleting a gate to make CI green is a
