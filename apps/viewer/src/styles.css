@@ -721,7 +721,9 @@ button:focus-visible {
   text-transform: uppercase;
   letter-spacing: 0.14em;
   color: var(--ink);
-  width: 62px;
+  /* Wide enough for the longest kind at this tracking (RETRIEVAL). At 62px it
+     ellipsised to RETRIEVA..., which reads as a different word. */
+  width: 86px;
   flex-shrink: 0;
   overflow: hidden;
   text-overflow: ellipsis;
