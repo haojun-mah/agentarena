@@ -1120,7 +1120,10 @@ button:focus-visible {
   /* Only the mask is bound here. The minimap is its own SVG, so --node-kind (set on
      each node wrapper) does not resolve inside it; node dots come from the
      MiniMap `nodeColor` prop instead, which is the only path that has the span. */
-  --xy-minimap-mask-background-color-props: color-mix(in srgb, var(--paper) 82%, transparent);
+  /* The mask is the area OUTSIDE the viewport window, drawn over the node dots.
+     Mixing it from --paper is right in light mode and wrong in dark, where it
+     became a white wash that buried the map; --paper-sunk follows both grounds. */
+  --xy-minimap-mask-background-color-props: color-mix(in srgb, var(--paper-sunk) 78%, transparent);
 }
 
 
