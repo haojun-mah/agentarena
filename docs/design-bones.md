@@ -31,6 +31,8 @@ saturated blue of any kind, emoji as UI icons.
 
 ## 2. Palette
 
+![light](mock-light.png) ![dark](mock-dark.png)
+
 Two themes, one contract. **Light is the default** (`html[data-theme="light"]`, no
 attribute); **dark is `html[data-theme="dark"]`**. Both are defined by the same token
 names in the same order, so a component never knows which theme is on. Every value below
@@ -80,31 +82,34 @@ light paper collapses them into one indistinguishable band.
 
 Rules, in priority order: (1) value separation ≥5 L\* between any two kinds, because a
 monochrome screenshot must still read; (2) hue is a second cue, never the only one;
-(3) no hue in the 185°–265° band, in either theme. Hues are grouped into four families —
+(3) no hue in the 185°–265° band, in either theme;
+(4) a kind keeps its family **across** themes — retrieval is verdigris in both, never clay in
+one and green in the other, so the reader's learned mapping survives the toggle. Hues are grouped into four families —
 **neutral** (structure: agent, custom, message, node, loop), **clay** (cognition: llm,
-thinking, retrieval), **verdigris** (action: tool, embedding), **vermilion** (fault:
+thinking), **verdigris** (action: tool,
+retrieval, embedding), **vermilion** (fault:
 error, which is the same ink as `--accent` by design).
 
 | Token | Light | Dark | Kind | Family |
 | :--- | :--- | :--- | :--- | :--- |
-| `--kind-agent` | `#252321` | `#ecebe9` | agent | neutral |
-| `--kind-custom` | `#3b3934` | `#c9c6c2` | custom | neutral |
-| `--kind-message` | `#4b4b4b` | `#ababab` | message | neutral |
-| `--kind-node` | `#625e57` | `#959088` | node | neutral |
-| `--kind-loop` | `#7c766e` | `#817b72` | loop | neutral |
-| `--kind-llm` | `#503222` | `#dec1b2` | llm | clay |
-| `--kind-thinking` | `#a76748` | `#b77756` | thinking | clay |
-| `--kind-retrieval` | `#7d4e36` | `#6b9e44` | retrieval | clay |
-| `--kind-tool` | `#354e21` | `#95c373` | tool | verdigris |
-| `--kind-embedding` | `#517733` | `#547d35` | embedding | verdigris |
-| `--kind-error` | `#921e16` | `#e76a61` | error | vermilion |
+| `--kind-agent` | `#23211f` | `#ecebe9` | agent | neutral |
+| `--kind-custom` | `#393733` | `#cbc9c4` | custom | neutral |
+| `--kind-message` | `#494949` | `#aeaeae` | message | neutral |
+| `--kind-node` | `#5f5b55` | `#9a958d` | node | neutral |
+| `--kind-loop` | `#746f67` | `#868177` | loop | neutral |
+| `--kind-llm` | `#513121` | `#dfc0b1` | llm | clay |
+| `--kind-thinking` | `#a96645` | `#b97654` | thinking | clay |
+| `--kind-tool` | `#354d20` | `#95c36d` | tool | verdigris |
+| `--kind-retrieval` | `#436228` | `#6fa142` | retrieval | verdigris |
+| `--kind-embedding` | `#527731` | `#578034` | embedding | verdigris |
+| `--kind-error` | `#8e1d15` | `#e7655b` | error | vermilion |
 
 Measured worst-case mark contrast against paper / paper-sunk / paper-plate:
 
 | Theme | worst kind | contrast | confusable pairs (ΔL\*<5 and Δhue<35°) |
 | :--- | :--- | :--- | :--- |
-| light | `--kind-loop` | 3.75 | none |
-| dark | `--kind-embedding` | 3.72 | none |
+| light | `--kind-thinking` | 3.75 | none |
+| dark | `--kind-embedding` | 3.87 | none |
 
 Status: `--ok` = `--kind-tool`, `--warn` = `--kind-thinking`, `--err` = `--kind-error`,
 `--run` = `--kind-retrieval`. (Status reuses ramp values on purpose: status is a kind of
