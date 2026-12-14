@@ -32,7 +32,6 @@ export function TopBar({ trace }: { trace: Trace | null }) {
   return (
     <header className="topbar">
       <div className="brand">
-        <span className="brand-mark" />
         <span>agentarena</span>
       </div>
 
@@ -105,7 +104,7 @@ export function TopBar({ trace }: { trace: Trace | null }) {
 function Stat({ label, value, tone }: { label: string; value: string; tone?: "err" }) {
   return (
     <span className="stat">
-      <span className="stat-value" style={{ color: tone === "err" ? "var(--err)" : undefined }}>{value}</span>
+      <span className={tone === "err" ? "stat-value is-err" : "stat-value"}>{value}</span>
       <span className="stat-label">{label}</span>
     </span>
   );

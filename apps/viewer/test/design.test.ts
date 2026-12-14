@@ -203,10 +203,38 @@ describe("type and motion", () => {
   });
 
   it("12. reduced motion turns off both animation and transition", () => {
-    const block = blockAfter(styles, "@media (prefers-reduced-motion: reduce)");
-    expect(block, "no prefers-reduced-motion block").not.toBeNull();
-    expect(block!, "animation is not disabled under reduced motion").toMatch(/animation:\s*none/);
-    expect(block!, "transition is not disabled under reduced motion").toMatch(/transition:\s*none/);
+    // There may be more than one reduced-motion block (a component-scoped one plus a
+    // global one). Collect them all: the contract is that together they disable both
+    // properties, and a `*` block that sets both is what actually enforces it.
+    const blocks: string[] = [];
+    for (let at = styles.indexOf("@media (prefers-reduced-motion: reduce)"); at !== -1; ) {
+      const open = styles.indexOf("{", at);
+      let depth = 0;
+      let end = -1;
+      for (let i = open; i < styles.length; i++) {
+        if (styles[i] === "{") depth++;
+        else if (styles[i] === "}") {
+          depth--;
+          if (depth === 0) {
+            end = i;
+            break;
+          }
+        }
+      }
+      if (end === -1) break;
+      blocks.push(styles.slice(open + 1, end));
+      at = styles.indexOf("@media (prefers-reduced-motion: reduce)", end);
+    }
+    expect(blocks.length, "no prefers-reduced-motion block").toBeGreaterThan(0);
+    const all = blocks.join("\n");
+    expect(all, "animation is not disabled under reduced motion").toMatch(/animation:\s*none/);
+    expect(all, "transition is not disabled under reduced motion").toMatch(/transition:\s*none/);
+    // Every animated property in the sheet must be reachable by a universal rule,
+    // otherwise a scoped block silently leaves other motion running.
+    expect(
+      all,
+      "reduced motion is only applied to individual selectors; add a `* { animation: none; transition: none }` block so nothing is missed",
+    ).toMatch(/\*\s*\{[^}]*animation:\s*none/);
   });
 });
 

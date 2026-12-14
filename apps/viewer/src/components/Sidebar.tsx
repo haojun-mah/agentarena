@@ -93,7 +93,7 @@ function RunItem({ run, active }: { run: RunSummary; active: boolean }) {
         {run.totals.errors > 0 ? (
           <>
             <span>·</span>
-            <span style={{ color: "var(--err)" }}>{run.totals.errors} err</span>
+            <span style={{ color: "var(--kind-error)" }}>{run.totals.errors} err</span>
           </>
         ) : null}
       </span>

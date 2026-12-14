@@ -173,7 +173,7 @@ export function DetailPanel({ trace }: { trace: Trace }) {
               <span className="detail-section-index">02</span> Error
             </div>
             <div className="block">
-              <pre className="block-body" style={{ color: "var(--err)" }}>
+              <pre className="block-body" style={{ color: "var(--kind-error)" }}>
                 {span.errorMessage}
               </pre>
             </div>

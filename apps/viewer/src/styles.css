@@ -183,13 +183,6 @@ button:focus-visible {
   flex-shrink: 0;
 }
 
-.brand-mark {
-  width: 9px;
-  height: 9px;
-  border-radius: 0;
-  background: var(--accent);
-}
-
 .topbar-sep {
   width: 1px;
   height: 22px;
@@ -1182,6 +1175,209 @@ button:focus-visible {
  * Last in the file on purpose: `.pill` and `.stat-row` are declared above, and a
  * media query does not win on precedence, only on order.
  */
+/* --- masthead metrics: a figure over its label, mono and tabular --- */
+.stat-value {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-value.is-err {
+  color: var(--kind-error);
+}
+
+.stat-label {
+  font-size: 9.5px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+/* --- theme switch: a text control, never an icon --- */
+.theme-toggle {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  padding: 3px 7px;
+  border: 1px solid var(--rule);
+  background: transparent;
+}
+
+.theme-toggle:hover {
+  color: var(--ink);
+  border-color: var(--rule-strong);
+}
+
+.theme-toggle[aria-pressed="true"] {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+
+/* --- numbered rail heads: index, title, count on one ruled line --- */
+.section-index {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.section-title {
+  flex: 1;
+  margin-left: 6px;
+}
+
+.section-count {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 400;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.group-head {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--ink-faint);
+  padding: 7px 12px 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.list-empty,
+.list-loading {
+  font-family: var(--serif);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-dim);
+  padding: 8px 12px;
+}
+
+.list-loading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--ink-faint);
+}
+
+/* --- detail panel: numbered sections and the child rows under them --- */
+.detail-section-index {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--ink-faint);
+  margin-right: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.child-chip {
+  font-family: var(--serif);
+  font-size: 12px;
+  text-align: left;
+  width: 100%;
+  border: none;
+  border-left: 2px solid transparent;
+  padding: 3px 6px;
+  background: transparent;
+}
+
+.child-chip:hover {
+  background: var(--paper-tint);
+}
+
+.error-block {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink);
+  border-left: 2px solid var(--kind-error);
+  padding: 6px 8px;
+  background: var(--paper-sunk);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* --- the kind bar on a graph node sits at the left edge, outside the padding --- */
+.node-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--node-kind);
+}
+
+/* --- timeline: kind glyph in the rail, duration centred inside the bar --- */
+.timeline-kind {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.timeline-label-text {
+  color: var(--ink);
+}
+
+.timeline-bar-inner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--paper-plate);
+  pointer-events: none;
+}
+
+/* --- tree: a kind mark before the caret, and the err tag on a row --- */
+.tree-kind-mark {
+  width: 3px;
+  height: 12px;
+  flex-shrink: 0;
+  background: var(--node-kind);
+}
+
+.tree-tag {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--kind-error);
+  margin-left: 6px;
+}
+
+/* --- turns: totals read as figure-over-label, not "3 turns" on one line --- */
+.turns-stat-value {
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.1;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.turns-stat-label {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
 @media (max-width: 820px) {
   .topbar {
     gap: 8px;
