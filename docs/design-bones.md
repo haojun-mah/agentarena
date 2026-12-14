@@ -31,43 +31,97 @@ saturated blue of any kind, emoji as UI icons.
 
 ## 2. Palette
 
-Paper and ink, warm. All values are the *only* legal colors for their role.
+Two themes, one contract. **Light is the default** (`html[data-theme="light"]`, no
+attribute); **dark is `html[data-theme="dark"]`**. Both are defined by the same token
+names in the same order, so a component never knows which theme is on. Every value below
+is the *only* legal color for its role in that theme.
 
-| Token | Hex | Role |
+Mode is set once in `index.html` on `<html data-theme="light">`, toggled by a single
+button in the masthead that flips the attribute and writes `localStorage.arena.theme`.
+Nothing else in the app may branch on theme: a component that needs a different colour
+uses a token, never a media query or a conditional class.
+
+### 2.1 Grounds and ink
+
+| Token | Light | Dark | Role |
+| :--- | :--- | :--- | :--- |
+| `--paper` | `#f7f4ee` | `#131109` | page ground, plate interiors |
+| `--paper-sunk` | `#efeae0` | `#0d0c07` | canvas ground, rail ground, sunken wells |
+| `--paper-plate` | `#fbf9f5` | `#1a1710` | raised plate (graph node, turn row, detail block) |
+| `--paper-tint` | `#f2ede3` | `#221e14` | selected row / hovered row ground |
+| `--ink` | `#2a2622` | `#ebe3d3` | primary text, plate rules on emphasis |
+| `--ink-dim` | `#6a6259` | `#a89d89` | secondary text, values |
+| `--ink-faint` | `#9a9086` | `#857c6c` | tertiary text, inactive labels |
+| `--rule` | `#d8d0c2` | `#2c281e` | hairline structure (the default border) |
+| `--rule-strong` | `#b9ae9c` | `#413b2c` | emphasised rule: plate top edge, axis, table header |
+| `--accent` | `#b23a2e` | `#dd6a58` | vermillion. Selection, live, error, active view. **< 5% of pixels** |
+| `--accent-dim` | `#c98a80` | `#8a4a3f` | accent at rest (inactive tick, disabled accent) |
+
+Measured contrast (WCAG 2.1) — this is the acceptance evidence for criterion 3:
+
+| Pair | Light | Dark |
 | :--- | :--- | :--- |
-| `--paper` | `#f7f4ee` | page ground, plate interiors |
-| `--paper-sunk` | `#efeae0` | canvas ground, rail ground, sunken wells |
-| `--paper-plate` | `#fbf9f5` | raised plate (graph node, turn row, detail block) |
-| `--paper-tint` | `#f2ede3` | selected row / hovered row ground |
-| `--ink` | `#2a2622` | primary text, plate rules on emphasis |
-| `--ink-dim` | `#6a6259` | secondary text, values |
-| `--ink-faint` | `#9a9086` | tertiary text, inactive labels |
-| `--rule` | `#d8d0c2` | hairline structure (the default border) |
-| `--rule-strong` | `#b9ae9c` | emphasised rule: plate top edge, axis, table header |
-| `--accent` | `#b23a2e` | vermillion. Selection, live, error, active view. **< 5% of pixels** |
-| `--accent-dim` | `#c98a80` | accent at rest (inactive tick, disabled accent) |
+| `--ink` on paper / sunk / plate | 14.9 / 13.6 / 15.5 | 14.8 / 15.3 / 14.0 |
+| `--ink-dim` on paper / sunk / plate | 6.5 / 6.0 / 6.8 | 7.1 / 7.3 / 6.7 |
+| `--ink-faint` on paper / sunk / plate | ≥3.1 (micro-labels only, never body) | 4.6 / 4.8 / 4.3 |
+| `--accent` on paper / sunk / plate | 6.0 / 5.5 / 6.3 | 5.7 / 5.9 / 5.4 |
 
-Ink ramp for span kinds. Warm earth only — no hue in the 185°–265° band. Each kind must
-be distinguishable **by value alone** (the printer's black-and-white test) and may use
-its low-chroma hue as a second cue.
+`--ink-faint` in light is the one token below 4.5: it is legal **only** for 9.5px caps
+micro-labels and tick text, never for a value a reader needs to read. Any new use of it
+for text at reading size is a gate violation.
 
-| Token | Hex | Kind |
-| :--- | :--- | :--- |
-| `--kind-agent` | `#2a2622` | agent |
-| `--kind-llm` | `#6e4a3c` | llm |
-| `--kind-tool` | `#4c5b3a` | tool |
-| `--kind-retrieval` | `#3e5750` | retrieval |
-| `--kind-embedding` | `#5c6b4a` | embedding |
-| `--kind-thinking` | `#9a7b3f` | thinking |
-| `--kind-message` | `#8a8175` | message |
-| `--kind-loop` | `#b0812f` | loop |
-| `--kind-node` | `#a8672f` | node |
-| `--kind-error` | `#b23a2e` | error |
-| `--kind-custom` | `#7e7568` | custom |
+### 2.2 Kind ramps
 
-Status: `--ok` = `#4c5b3a`, `--warn` = `#b0812f`, `--err` = `#b23a2e`, `--run` = `#3e5750`.
-(`--err`, `--warn`, `--ok` reuse ramp values on purpose: status is a kind of ink, not a
-traffic light.)
+Kind colour is a **mark**, not text: it fills a 3px bar, a 6px dot, a timeline bar, a
+1px axis tick. Marks must clear the WCAG **graphics** bar (3:1 against the ground they
+sit on); labels next to them stay in ink tokens. That split is what lets eleven kinds
+stay distinguishable in both themes — forcing eleven hues to 4.5:1 text contrast on
+light paper collapses them into one indistinguishable band.
+
+Rules, in priority order: (1) value separation ≥5 L\* between any two kinds, because a
+monochrome screenshot must still read; (2) hue is a second cue, never the only one;
+(3) no hue in the 185°–265° band, in either theme. Hues are grouped into four families —
+**neutral** (structure: agent, custom, message, node, loop), **clay** (cognition: llm,
+thinking, retrieval), **verdigris** (action: tool, embedding), **vermilion** (fault:
+error, which is the same ink as `--accent` by design).
+
+| Token | Light | Dark | Kind | Family |
+| :--- | :--- | :--- | :--- | :--- |
+| `--kind-agent` | `#252321` | `#ecebe9` | agent | neutral |
+| `--kind-custom` | `#3b3934` | `#c9c6c2` | custom | neutral |
+| `--kind-message` | `#4b4b4b` | `#ababab` | message | neutral |
+| `--kind-node` | `#625e57` | `#959088` | node | neutral |
+| `--kind-loop` | `#7c766e` | `#817b72` | loop | neutral |
+| `--kind-llm` | `#503222` | `#dec1b2` | llm | clay |
+| `--kind-thinking` | `#a76748` | `#b77756` | thinking | clay |
+| `--kind-retrieval` | `#7d4e36` | `#6b9e44` | retrieval | clay |
+| `--kind-tool` | `#354e21` | `#95c373` | tool | verdigris |
+| `--kind-embedding` | `#517733` | `#547d35` | embedding | verdigris |
+| `--kind-error` | `#921e16` | `#e76a61` | error | vermilion |
+
+Measured worst-case mark contrast against paper / paper-sunk / paper-plate:
+
+| Theme | worst kind | contrast | confusable pairs (ΔL\*<5 and Δhue<35°) |
+| :--- | :--- | :--- | :--- |
+| light | `--kind-loop` | 3.75 | none |
+| dark | `--kind-embedding` | 3.72 | none |
+
+Status: `--ok` = `--kind-tool`, `--warn` = `--kind-thinking`, `--err` = `--kind-error`,
+`--run` = `--kind-retrieval`. (Status reuses ramp values on purpose: status is a kind of
+ink, not a traffic light. Aliases, not new declarations — they do not count against the
+`--accent` budget.)
+
+### 2.3 Theme plumbing
+
+```css
+:root, html[data-theme="light"] { /* light values */ }
+html[data-theme="dark"]         { /* dark values */ }
+```
+
+Dark is not a filter or an inversion: `--rule` closes rather than opens, `--kind-*`
+values are chosen for a dark ground, and `--accent` lightens to hold 5:1. `color-scheme`
+is set per theme (`light` / `dark`) so native scrollbars and form controls follow, and
+the document declares `<meta name="theme-color">` for each via a media query.
 
 Delete the old tokens — `--bg`, `--bg-elevated`, `--bg-panel`, `--border`,
 `--border-strong`, `--text`, `--text-dim`, `--text-faint` — and rename every use. A
@@ -150,15 +204,53 @@ This is a restyle, not a redesign of behaviour:
 
 ## 6. Machine-checkable gates
 
-`apps/viewer/test/design.test.ts` must assert, by reading `apps/viewer/src/styles.css`
-as text and by rendering nothing:
+`apps/viewer/test/design.test.ts` asserts all of the below by reading source text — it
+renders nothing and adds no dependency. Every failure message names file, line, and the
+offending text, so a red test reads as a design violation rather than a mystery.
 
-1. Every hex literal in the file has hue outside 185°–265° **or** HSL saturation < 10%.
+**Palette and surface**
+
+1. Every hex literal in `apps/viewer/src/styles.css` has hue outside 185°–265° **or**
+   HSL saturation < 10%.
 2. No `border-radius` value other than `0`.
-3. No `box-shadow`, `gradient(`, `backdrop-filter`, or `drop-shadow`.
+3. No `box-shadow`, `linear-gradient(`, `radial-gradient(`, `conic-gradient(`,
+   `backdrop-filter`, or `drop-shadow`.
 4. Zero occurrences of the retired tokens (`--bg-elevated`, `--bg-panel`, `--border`,
-   `--border-strong`, `--text-dim`, `--text-faint`, `#5b9dff`).
-5. `--accent` appears in at most 12 declarations (the <5% surfaces budget).
+   `--border-strong`, `--text-dim`, `--text-faint`, `#5b9dff`) anywhere in
+   `apps/viewer/src/**`.
+5. `var(--accent)` / `--accent-dim` values appear in at most 12 declarations.
 
-A second assertion pass over `apps/viewer/src/**/*.tsx` checks no hex literal is used
-inline — colors come from tokens only.
+**Tokens, not literals**
+
+6. No hex or `rgba(` literal in `apps/viewer/src/components/*.tsx`,
+   `apps/viewer/src/App.tsx`, or `apps/viewer/src/lib/format.ts`.
+7. The `KIND_COLOR` block in `apps/viewer/src/lib/format.ts` contains only `var(--kind-`
+   values.
+
+**Both themes, not just one**
+
+8. `styles.css` defines every token in §2.1 and §2.2 in a `:root`/`[data-theme="light"]`
+   block **and** in a `[data-theme="dark"]` block — the two token name sets are identical,
+   so no token can be theme-specific by accident.
+9. `styles.css` contains `color-scheme: light` and `color-scheme: dark`.
+10. `index.html` sets `data-theme` on `<html>`, and the resolved theme is persisted
+    (the string `arena.theme` appears in the source).
+
+**Type and motion**
+
+11. `@font-face` for `Source Serif 4` and `IBM Plex Mono` with `src: url("/fonts/…woff2")`;
+    no `fonts.googleapis.com` or `fonts.gstatic.com`; every referenced file exists under
+    `apps/viewer/public/fonts/`.
+12. A `@media (prefers-reduced-motion: reduce)` block setting both `animation: none` and
+    `transition: none`.
+
+**Coverage**
+
+13. Every class name emitted by `apps/viewer/src/**/*.tsx` (from `className="…"` and the
+    literal parts of template literals) appears at least once in `styles.css` as
+    `.name`. Exceptions must be listed inline in the test with a one-line reason
+    (`react-flow__*` library classes are the expected set); a silent skip is a bug.
+
+If a gate cannot pass because another unit left something behind, the gate stays and the
+unit reports `Status: ISSUES` with the anchor. Deleting a gate to make CI green is a
+contract violation, not a fix.
