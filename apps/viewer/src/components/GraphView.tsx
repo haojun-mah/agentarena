@@ -174,7 +174,7 @@ function GraphInner({ trace }: { trace: Trace }) {
       fitViewOptions={{ maxZoom: 1, padding: 0.1 }}
       proOptions={{ hideAttribution: true }}
     >
-      <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#1c242d" />
+      <Background variant={BackgroundVariant.Lines} gap={44} color="var(--rule)" />
       <Controls showInteractive={false} position="bottom-left" />
       <MiniMap
         pannable
@@ -182,9 +182,8 @@ function GraphInner({ trace }: { trace: Trace }) {
         position="bottom-right"
         nodeColor={(node) => {
           const span = (node.data as TraceNode["data"]).span;
-          return KIND_COLOR[span.kind] ?? "#6b7d92";
+          return KIND_COLOR[span.kind] ?? "var(--kind-custom)";
         }}
-        maskColor="rgba(11, 13, 16, 0.75)"
         style={{ width: 160, height: 110 }}
       />
     </ReactFlow>

@@ -100,6 +100,7 @@ function TreeRow({
         onMouseEnter={() => hoverSpan(span.id)}
         onMouseLeave={() => hoverSpan(null)}
       >
+        <span className="tree-kind-mark" />
         <span
           className="tree-caret"
           onClick={(event) => {
